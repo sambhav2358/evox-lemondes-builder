@@ -56,7 +56,6 @@ jobs:
           # Batch 2: Prebuilts (synced & pruned separately to stay under disk cap)
           xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
           find .repo -name "*.pack" -delete
-          rm -rf prebuilts/*/darwin-x86 prebuilts/*/*/darwin-x86 prebuilts/*/windows*
           df -h
 
       - name: Configure Target & Compile Evolution X
