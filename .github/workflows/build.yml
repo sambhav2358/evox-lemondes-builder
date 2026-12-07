@@ -60,7 +60,8 @@ jobs:
           df -h
 
       - name: Configure Target & Compile Evolution X
-        run: cd ~/evox
+        run: |
+          cd ~/evox
           rm -f packages/modules/Connectivity/nearby/tests/integration/privileged/Android.bp
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
           source build/envsetup.sh
