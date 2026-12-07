@@ -38,12 +38,23 @@ jobs:
           mkdir -p .repo/local_manifests
           cp $GITHUB_WORKSPACE/lemonades.xml .repo/local_manifests/lemonades.xml
 
-          # Batch 1: Everything except prebuilts
-          repo list -p | grep -v '^prebuilts/' | xargs -r repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
+          # Resolve exact project paths directly from the initialized manifest
+          repo manifest -o /tmp/resolved.xml
+          python3 -c "
+          import xml.etree.ElementTree as ET
+          paths = sorted({p.get('path') or p.get('name') for p in ET.parse('/tmp/resolved.xml').findall('.//project') if (p.get('path') or p.get('name'))})
+          open('/tmp/batch1.txt', 'w').write('\n'.join([p for p in paths if not p.startswith('prebuilts/')]) + '\n')
+          open('/tmp/batch2.txt', 'w').write('\n'.join([p for p in paths if p.startswith('prebuilts/')]) + '\n')
+          "
+          echo "Batch 1 repos: $(wc -l < /tmp/batch1.txt) | Batch 2 repos: $(wc -l < /tmp/batch2.txt)"
+          test -s /tmp/batch1.txt && test -s /tmp/batch2.txt
+
+          # Batch 1: Core OS, frameworks, device, kernel & vendor trees
+          xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
           find .repo -name "*.pack" -delete
 
-          # Batch 2: Prebuilts (largest folder, synced & pruned separately)
-          repo list -p | grep '^prebuilts/' | xargs -r repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
+          # Batch 2: Prebuilts (synced & pruned separately to stay under disk cap)
+          xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
           find .repo -name "*.pack" -delete
           rm -rf prebuilts/*/darwin-x86 prebuilts/*/*/darwin-x86 prebuilts/*/windows*
           df -h
@@ -51,15 +62,15 @@ jobs:
       - name: Configure Target & Compile Evolution X
         run: |
           cd ~/evox
-          sed -i '/PRODUCT_NAME := lineage_lemonades/i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
+          sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
           source build/envsetup.sh
-          breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-userdebug
+          breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
 
-          # Safe to delete .repo after breakfast verifies dependencies
+          # Safe to delete .repo now that breakfast has verified dependencies
           rm -rf .repo
 
-          # Add 10GB swapfile & limit Java heap to avoid OOM
-          sudo fallocate -l 10G /swapfile
+          # Add 12GB swapfile & cap Java heap to prevent OOM
+          sudo fallocate -l 12G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
