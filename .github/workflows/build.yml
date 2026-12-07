@@ -1,0 +1,67 @@
+name: Build Evolution X (Android 17) for OnePlus 9R
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Builder Repo
+        uses: actions/checkout@v4
+
+      - name: Free Up Runner Disk Space
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Setup Build Environment & Swap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-mako
+          mkdir -p ~/bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+          git config --global user.name "Builder"
+          git config --global user.email "builder@example.com"
+          # Add 24GB swap to prevent RAM OOM during linking
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          df -h
+
+      - name: Initialize & Sync Evolution X (cnb)
+        run: |
+          mkdir -p ~/evox && cd ~/evox
+          repo init -u https://github.com/Evolution-X/manifest -b cnb --git-lfs --depth=1
+          mkdir -p .repo/local_manifests
+          cp $GITHUB_WORKSPACE/lemonades.xml .repo/local_manifests/lemonades.xml
+          repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+          # Delete .repo after sync to free ~55GB disk space on the runner
+          rm -rf .repo
+          df -h
+
+      - name: Configure & Compile Evolution X
+        run: |
+          cd ~/evox
+          # Inject Evolution X flags into lineage_lemonades.mk
+          sed -i '/PRODUCT_NAME := lineage_lemonades/i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
+          source build/envsetup.sh
+          lunch lineage_lemonades-bp2a-userdebug || lunch lineage_lemonades-cp2a-userdebug || breakfast lemonades
+          m evolution -j$(nproc --all)
+
+      - name: Upload ROM Zip to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: evox-a17-${{ github.run_number }}
+          name: Evolution X Android 17 - OnePlus 9R (Build #${{ github.run_number }})
+          files: |
+            /home/runner/evox/out/target/product/lemonades/EvolutionX-*.zip
+            /home/runner/evox/out/target/product/lemonades/boot.img
+            /home/runner/evox/out/target/product/lemonades/recovery.img
+            /home/runner/evox/out/target/product/lemonades/dtbo.img
+            /home/runner/evox/out/target/product/lemonades/vbmeta.img
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
