@@ -49,20 +49,19 @@ jobs:
           echo "Batch 1 repos: $(wc -l < /tmp/batch1.txt) | Batch 2 repos: $(wc -l < /tmp/batch2.txt)"
           test -s /tmp/batch1.txt && test -s /tmp/batch2.txt
 
-          # Batch 1: Core OS, frameworks, device, kernel & vendor trees
+          # Batch 1: Core OS, frameworks, cts, device, kernel & vendor trees
           xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
           find .repo -name "*.pack" -delete
 
           # Batch 2: Prebuilts (synced & pruned separately to stay under disk cap)
           xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
           find .repo -name "*.pack" -delete
-          rm -rf prebuilts/*/darwin-x86 prebuilts/*/*/darwin-x86 prebuilts/*/windows*
+          rm -rf prebuilts/*/darwin-x86 prebuilts/*/*/darwin-x86 prebuilts/*/windows* prebuilts/qemu-kernel prebuilts/android-emulator
           df -h
 
       - name: Configure Target & Compile Evolution X
         run: |
           cd ~/evox
-          rm -f packages/modules/Connectivity/nearby/tests/integration/privileged/Android.bp
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
@@ -70,12 +69,11 @@ jobs:
           # Safe to delete .repo now that breakfast has verified dependencies
           rm -rf .repo
 
-          # Add 12GB swapfile & cap Java heap to prevent OOM
+          # Add 10GB swapfile & cap Java heap to prevent OOM
           sudo fallocate -l 10G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon /swapfile2
-          free -h
           df -h
 
           export JAVA_TOOL_OPTIONS="-Xmx4g"
