@@ -18,11 +18,12 @@ jobs:
       - name: Clean Preinstalled Runner Tools
         uses: rokibhasansagar/slimhub_actions@main
 
-      - name: Disk Cleanup, 32GB ZRAM & Build Tools
+      - name: Disk Cleanup, 32GB ZRAM, Btrfs Workspace & Build Tools
         run: |
+          set -e
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium /usr/share/swift /usr/local/julia* /var/lib/docker
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd
+          sudo apt-get install -y btrfs-progs bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd
 
           # Enable 32GB zstd ZRAM (compresses ~35GB Soong graph into ~5GB RAM, 0GB disk)
           if ! sudo modprobe zram 2>/dev/null; then
@@ -36,26 +37,39 @@ jobs:
           zramctl
           free -h
 
+          # Create 250GB sparse Btrfs loopback with zstd:3 compression for ~/evox
+          sudo truncate -s 250G /btrfs_build.img
+          sudo mkfs.btrfs -q /btrfs_build.img
+          mkdir -p ~/evox
+          sudo mount -o loop,compress-force=zstd:3,noatime,discard=async /btrfs_build.img ~/evox
+          sudo chown -R $USER:$USER ~/evox
+
           mkdir -p ~/bin
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> $GITHUB_PATH
           git config --global user.name "Builder"
           git config --global user.email "builder@example.com"
-          df -h
+          df -h / ~/evox
 
       - name: Staged Space-Safe Sync of Evolution X (cnb)
         run: |
-          mkdir -p ~/evox && cd ~/evox
+          set -e
+          cd ~/evox
           repo init -u https://github.com/Evolution-X/manifest -b cnb --git-lfs --depth=1
           mkdir -p .repo/local_manifests
-          cp $GITHUB_WORKSPACE/lemonades.xml .repo/local_manifests/lemonades.xml
+          cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
-          # Resolve exact project paths directly from the initialized manifest
+          # Resolve exact project paths and skip vendor/gms for Vanilla build
           repo manifest -o /tmp/resolved.xml
           python3 -c "
           import xml.etree.ElementTree as ET
-          paths = sorted({p.get('path') or p.get('name') for p in ET.parse('/tmp/resolved.xml').findall('.//project') if (p.get('path') or p.get('name'))})
+          paths = sorted({
+              p.get('path') or p.get('name')
+              for p in ET.parse('/tmp/resolved.xml').findall('.//project')
+              if (p.get('path') or p.get('name'))
+              and not (p.get('path') or '').startswith('vendor/gms')
+          })
           open('/tmp/batch1.txt', 'w').write('\n'.join([p for p in paths if not p.startswith('prebuilts/')]) + '\n')
           open('/tmp/batch2.txt', 'w').write('\n'.join([p for p in paths if p.startswith('prebuilts/')]) + '\n')
           "
@@ -69,10 +83,11 @@ jobs:
           # Batch 2: Prebuilts (synced & pruned separately to stay under disk cap)
           xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
           find .repo -name "*.pack" -delete
-          df -h
+          df -h / ~/evox
 
       - name: Configure Target & Compile Evolution X
         run: |
+          set -e
           cd ~/evox
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := false' device/oneplus/lemonades/lineage_lemonades.mk
           source build/envsetup.sh
@@ -81,14 +96,14 @@ jobs:
           # Safe to delete .repo now that breakfast has verified dependencies
           rm -rf .repo
 
-          # Add 16GB fallback disk swap (lower priority than 32GB ZRAM -> 68GB total VM)
-          sudo fallocate -l 16G /swapfile2
+          # Add 28GB fallback disk swap on ext4 (lower priority than 32GB ZRAM -> 75GB total VM)
+          sudo fallocate -l 28G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
           swapon --show
           free -h
-          df -h
+          df -h / ~/evox
 
           export JAVA_TOOL_OPTIONS="-Xmx4g"
           m evolution -j$(nproc) > /tmp/build.log 2>&1 &
@@ -96,7 +111,7 @@ jobs:
 
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
-            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk Free: $(df -h / | awk 'NR==2{print $4}') ==="
+            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}') ==="
             tr '\r' '\n' < /tmp/build.log | tail -n 3 || true
           done
 
