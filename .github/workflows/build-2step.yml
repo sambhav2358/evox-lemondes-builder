@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17) - 2-Step CCache
+name: Build Evolution X (Android 17 GMS) - 2-Step CCache
 
 on:
   workflow_dispatch:
@@ -65,7 +65,7 @@ jobs:
             echo ">>> No previous ccache-store release found. Starting fresh (Run 1)."
           fi
 
-      - name: Staged Space-Safe Sync of Evolution X (cnb)
+      - name: Staged Space-Safe Sync of Evolution X (cnb + GMS)
         run: |
           set -e
           cd ~/evox
@@ -73,7 +73,7 @@ jobs:
           mkdir -p .repo/local_manifests
           cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
-          # Skip vendor/gms for Vanilla build
+          # Sync all repos including vendor/gms in two space-safe batches
           repo manifest -o /tmp/resolved.xml
           python3 -c "
           import xml.etree.ElementTree as ET
@@ -81,7 +81,6 @@ jobs:
               p.get('path') or p.get('name')
               for p in ET.parse('/tmp/resolved.xml').findall('.//project')
               if (p.get('path') or p.get('name'))
-              and not (p.get('path') or '').startswith('vendor/gms')
           })
           open('/tmp/batch1.txt', 'w').write('\n'.join([p for p in paths if not p.startswith('prebuilts/')]) + '\n')
           open('/tmp/batch2.txt', 'w').write('\n'.join([p for p in paths if p.startswith('prebuilts/')]) + '\n')
@@ -97,103 +96,9 @@ jobs:
         run: |
           set -e
           cd ~/evox
-          sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := false' device/oneplus/lemonades/lineage_lemonades.mk
+          sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
 
           # Auto-fix missing fingerprint-service.oneplus
           if ! grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
             if grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oplus"' device/ hardware/ vendor/ 2>/dev/null; then
               grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i 's/android.hardware.biometrics.fingerprint-service.oneplus/android.hardware.biometrics.fingerprint-service.oplus/g'
-            else
-              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.fingerprint-service.oneplus/d'
-            fi
-          fi
-
-          # Strip non-existent face-service.oneplus
-          grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
-
-          source build/envsetup.sh
-          breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
-          rm -rf .repo
-
-          # 28GB fallback swap on ext4 (75GB total virtual memory)
-          sudo fallocate -l 28G /swapfile2
-          sudo chmod 600 /swapfile2
-          sudo mkswap /swapfile2
-          sudo swapon -p 10 /swapfile2
-
-          # Configure CCache inside Btrfs workspace
-          export USE_CCACHE=1
-          export CCACHE_EXEC=/usr/bin/ccache
-          export CCACHE_DIR="$HOME/evox/.ccache"
-          ccache -M 25G
-          ccache -o compression=true
-          export JAVA_TOOL_OPTIONS="-Xmx4g"
-
-          # Run build with 255-minute (4h 15m) timeout so we have ~1h left to upload ccache
-          timeout --signal=SIGINT 255m m evolution -j$(nproc) > /tmp/build.log 2>&1 &
-          BUILD_PID=$!
-
-          while kill -0 $BUILD_PID 2>/dev/null; do
-            sleep 60
-            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}') ==="
-            tr '\r' '\n' < /tmp/build.log | tail -n 3 || true
-          done
-
-          set +e
-          wait $BUILD_PID
-          BUILD_STATUS=$?
-          set -e
-
-          ccache -s
-
-          if [ $BUILD_STATUS -eq 0 ]; then
-            echo "build_done=true" >> "$GITHUB_OUTPUT"
-            echo ">>> BUILD COMPLETED SUCCESSFULLY!"
-          elif [ $BUILD_STATUS -eq 124 ]; then
-            echo "build_done=false" >> "$GITHUB_OUTPUT"
-            echo ">>> Safe 4h15m cutoff reached. Saving ccache for Run 2..."
-          else
-            echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
-            tr '\r' '\n' < /tmp/build.log | tail -n 80
-            exit $BUILD_STATUS
-          fi
-
-      - name: Save CCache to GitHub Release (For Next Run)
-        if: steps.compile.outputs.build_done == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          mkdir -p /tmp/ccache_out
-          # Pack and split into 1.8 GB chunks (under GitHub's 2 GiB per-asset limit)
-          tar --use-compress-program="zstd -T0 -3" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
-          ls -lh /tmp/ccache_out/
-
-          # Replace old ccache-store release with updated cache
-          gh release delete ccache-store --yes --cleanup-tag 2>/dev/null || true
-          gh release create ccache-store /tmp/ccache_out/ccache.tar.zst.* \
-            --title "CCache Store (Auto)" \
-            --notes "Intermediate compiler cache. Trigger the workflow again to resume and finish the build."
-
-      - name: Upload Build Log on Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-${{ github.run_number }}
-          path: /tmp/build.log
-          if-no-files-found: ignore
-
-      - name: Upload ROM Zip to GitHub Releases
-        if: steps.compile.outputs.build_done == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: evox-a17-${{ github.run_number }}
-          name: Evolution X Android 17 - OnePlus 9R (Build #${{ github.run_number }})
-          files: |
-            /home/runner/evox/out/target/product/lemonades/*.zip
-            /home/runner/evox/out/target/product/lemonades/boot.img
-            /home/runner/evox/out/target/product/lemonades/recovery.img
-            /home/runner/evox/out/target/product/lemonades/dtbo.img
-            /home/runner/evox/out/target/product/lemonades/vbmeta.img
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
