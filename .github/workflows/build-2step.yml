@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17 GMS) - 2-Step CCache
+name: Build Evolution X (Android 17 GMS) - Auto-Chained Overnight
 
 on:
   workflow_dispatch:
@@ -10,15 +10,35 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        pass: [1, 2]
 
     steps:
+      - name: Check If ROM Already Built in Pass 1
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "evox-a17-gms-${{ github.run_number }}" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo ">>> ROM already released in Pass 1! Skipping Pass 2."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout Builder Repo
+        if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
       - name: Clean Preinstalled Runner Tools
+        if: steps.check.outputs.skip != 'true'
         uses: rokibhasansagar/slimhub_actions@main
 
       - name: Disk Cleanup, 32GB ZRAM, Btrfs Workspace & Build Tools
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -e
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium /usr/share/swift /usr/local/julia* /var/lib/docker
@@ -52,20 +72,38 @@ jobs:
           df -h / ~/evox
 
       - name: Restore CCache from Previous Run (If Available)
+        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p /tmp/ccache_dl
-          if gh release download ccache-store -p "ccache.tar.zst.*" -D /tmp/ccache_dl 2>/dev/null; then
-            echo ">>> Found saved ccache! Extracting into ~/evox/.ccache..."
+          set -e
+          if gh release view ccache-store -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo ">>> Found ccache-store release! Downloading..."
+            DL_OK=0
+            for i in 1 2 3; do
+              rm -rf /tmp/ccache_dl
+              mkdir -p /tmp/ccache_dl
+              if gh release download ccache-store -R "${{ github.repository }}" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
+                DL_OK=1
+                break
+              fi
+              echo ">>> Download attempt $i failed, retrying in 15s..."
+              sleep 15
+            done
+            if [ "$DL_OK" -ne 1 ]; then
+              echo ">>> ERROR: Failed to download existing ccache-store after 3 attempts."
+              exit 1
+            fi
+            echo ">>> Extracting ccache into ~/evox/.ccache..."
             cat /tmp/ccache_dl/ccache.tar.zst.* | tar --use-compress-program=unzstd -xf - -C ~/evox
             rm -rf /tmp/ccache_dl
-            ccache -d ~/evox/.ccache -s
+            ccache -d ~/evox/.ccache -s || true
           else
-            echo ">>> No previous ccache-store release found. Starting fresh (Run 1)."
+            echo ">>> No previous ccache-store release found. Starting fresh."
           fi
 
       - name: Staged Space-Safe Sync of Evolution X (cnb + GMS)
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -e
           cd ~/evox
@@ -73,7 +111,7 @@ jobs:
           mkdir -p .repo/local_manifests
           cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
-          # Sync all repos including vendor/gms in two space-safe batches
+          # Sync all repos including vendor/gms in two space-safe batches with retry
           repo manifest -o /tmp/resolved.xml
           python3 -c "
           import xml.etree.ElementTree as ET
@@ -85,14 +123,15 @@ jobs:
           open('/tmp/batch1.txt', 'w').write('\n'.join([p for p in paths if not p.startswith('prebuilts/')]) + '\n')
           open('/tmp/batch2.txt', 'w').write('\n'.join([p for p in paths if p.startswith('prebuilts/')]) + '\n')
           "
-          xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
+          xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
-          xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune
+          xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
           find .repo -name "*.pack" -delete
           df -h / ~/evox
 
-      - name: Configure Target & Compile (With 4h15m Safe Cutoff)
+      - name: Configure Target & Compile (With 4h30m Safe Cutoff + Auto Swap Shrink)
         id: compile
+        if: steps.check.outputs.skip != 'true'
         run: |
           set -e
           cd ~/evox
@@ -113,8 +152,9 @@ jobs:
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
           rm -rf .repo
+          sudo fstrim -v ~/evox || true
 
-          # 28GB fallback swap on ext4 (75GB total virtual memory)
+          # 28GB swapfile for soong_build peak (auto-shrunk to 8GB once Ninja starts)
           sudo fallocate -l 28G /swapfile2
           sudo chmod 600 /swapfile2
           sudo mkswap /swapfile2
@@ -128,12 +168,29 @@ jobs:
           ccache -o compression=true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
-          # Run build with 255-minute (4h 15m) timeout so we have ~1h left to upload ccache
-          timeout --signal=SIGINT 255m m evolution -j$(nproc) > /tmp/build.log 2>&1 &
+          echo "compile_started=true" >> "$GITHUB_OUTPUT"
+          START_TS=$(date +%s)
+
+          # Run build with 270-minute (4h 30m) safe cutoff + 2m kill guard
+          timeout --signal=SIGINT --kill-after=2m 270m m evolution -j$(nproc) > /tmp/build.log 2>&1 &
           BUILD_PID=$!
 
+          SWAP_SHRUNK=0
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
+            # Reclaim +20GB physical disk once soong_build & Kati finish and Ninja (10000+ targets) starts
+            if [ "$SWAP_SHRUNK" -eq 0 ] && tr '\r' '\n' < /tmp/build.log 2>/dev/null | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; then
+              echo ">>> Ninja compilation active! Shrinking /swapfile2 (28G -> 8G) to reclaim +20GB disk..."
+              if sudo swapoff /swapfile2 2>/dev/null; then
+                sudo rm -f /swapfile2
+                sudo fallocate -l 8G /swapfile2
+                sudo chmod 600 /swapfile2
+                sudo mkswap /swapfile2 >/dev/null
+                sudo swapon -p 10 /swapfile2
+                SWAP_SHRUNK=1
+                echo ">>> Disk reclaimed! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+              fi
+            fi
             echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}') ==="
             tr '\r' '\n' < /tmp/build.log | tail -n 3 || true
           done
@@ -143,75 +200,118 @@ jobs:
           BUILD_STATUS=$?
           set -e
 
-          ccache -s
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          ccache -s || true
 
           if [ $BUILD_STATUS -eq 0 ]; then
             echo "build_done=true" >> "$GITHUB_OUTPUT"
             echo ">>> BUILD COMPLETED SUCCESSFULLY!"
-          elif [ $BUILD_STATUS -eq 124 ]; then
+          elif [ $BUILD_STATUS -eq 124 ] || { [ $BUILD_STATUS -eq 137 ] && [ $ELAPSED -ge 16000 ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
-            echo ">>> Safe 4h15m cutoff reached. Saving ccache for Run 2..."
+            echo ">>> Safe 4h30m cutoff reached. Saving ccache for next pass..."
           else
             echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
             tr '\r' '\n' < /tmp/build.log | tail -n 80
             exit $BUILD_STATUS
           fi
 
-      - name: Save CCache to GitHub Release (For Next Run)
-        if: steps.compile.outputs.build_done == 'false'
+      - name: Save CCache to GitHub Release (For Next Pass / Run)
+        if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true' && steps.compile.outputs.build_done != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
+          sudo swapoff /swapfile2 2>/dev/null || true
+          sudo rm -f /swapfile2
+          rm -rf ~/evox/out
+          sudo fstrim ~/evox 2>/dev/null || true
+
+          CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
+          if [ "$CCACHE_MB" -lt 100 ]; then
+            echo ">>> CCache only ${CCACHE_MB}MB; skipping upload to protect existing cache."
+            exit 0
+          fi
+
           mkdir -p /tmp/ccache_out
-          # Pack and split into 1.8 GB chunks (under GitHub's 2 GiB per-asset limit)
           tar --use-compress-program="zstd -T0 -3" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
           ls -lh /tmp/ccache_out/
 
-          # Replace old ccache-store release with updated cache
-          gh release delete ccache-store --yes --cleanup-tag 2>/dev/null || true
-          gh release create ccache-store /tmp/ccache_out/ccache.tar.zst.* \
-            --title "CCache Store (Auto)" \
-            --notes "Intermediate compiler cache. Trigger the workflow again to resume and finish the build."
+          gh release delete ccache-store -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          sleep 5
+          UPLOAD_OK=0
+          for i in 1 2 3; do
+            if gh release create ccache-store /tmp/ccache_out/ccache.tar.zst.* \
+              -R "${{ github.repository }}" \
+              --title "CCache Store (Auto)" \
+              --notes "Intermediate compiler cache (Pass ${{ matrix.pass }})."; then
+              UPLOAD_OK=1
+              break
+            fi
+            echo ">>> CCache upload attempt $i failed, retrying in 15s..."
+            sleep 15
+          done
+          if [ "$UPLOAD_OK" -ne 1 ]; then
+            echo ">>> ERROR: Failed to upload ccache-store after 3 attempts."
+            exit 1
+          fi
 
       - name: Upload Build Log on Failure
-        if: failure()
+        if: failure() && steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ github.run_number }}
+          name: build-log-${{ github.run_number }}-pass${{ matrix.pass }}
           path: /tmp/build.log
           if-no-files-found: ignore
 
       - name: Prepare & Upload ROM Zip to GitHub Releases
-        if: steps.compile.outputs.build_done == 'true'
+        if: steps.check.outputs.skip != 'true' && steps.compile.outputs.build_done == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
+          sudo swapoff /swapfile2 2>/dev/null || true
+          sudo rm -f /swapfile2
+
           OUT_DIR="/home/runner/evox/out/target/product/lemonades"
           mkdir -p /tmp/rom_release
 
-          # Copy partition images if present
-          for img in boot.img recovery.img dtbo.img vbmeta.img; do
+          for img in boot.img recovery.img dtbo.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_vendor.img; do
             [ -f "$OUT_DIR/$img" ] && cp "$OUT_DIR/$img" /tmp/rom_release/
           done
 
-          # Copy ROM zip, auto-splitting into 1.8 GB parts if over 1.9 GB
-          for z in "$OUT_DIR"/*.zip; do
+          ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
+          if [ -z "$ROM_ZIPS" ]; then
+            ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
+          fi
+          if [ -z "$ROM_ZIPS" ]; then
+            ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "*.zip" ! -name "*-target_files-*.zip" ! -name "*-img-*.zip" ! -name "*-symbols*.zip")
+          fi
+
+          if [ -z "$ROM_ZIPS" ]; then
+            echo ">>> ERROR: No flashable ROM zip found in $OUT_DIR!"
+            ls -lh "$OUT_DIR"
+            exit 1
+          fi
+
+          while IFS= read -r z; do
             [ -f "$z" ] || continue
             SIZE=$(stat -c%s "$z")
             BASE=$(basename "$z")
+            (cd "$OUT_DIR" && sha256sum "$BASE") >> /tmp/rom_release/SHA256SUMS.txt
             if [ "$SIZE" -gt 1992294400 ]; then
               split -b 1800M "$z" "/tmp/rom_release/${BASE}.part"
             else
               cp "$z" "/tmp/rom_release/${BASE}"
             fi
-          done
+          done <<< "$ROM_ZIPS"
 
           ls -lh /tmp/rom_release/
 
-          gh release create "evox-a17-gms-${{ github.run_number }}" /tmp/rom_release/* \
-            --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }})" \
-            --notes "If the ROM zip is split into .partaa / .partab files, rejoin before flashing:
-          Linux/macOS/Termux: cat EvolutionX*.zip.part* > EvolutionX.zip
-          Windows CMD: copy /b EvolutionX*.zip.partaa + EvolutionX*.zip.partab EvolutionX.zip"
+          for i in 1 2 3; do
+            gh release create "evox-a17-gms-${{ github.run_number }}" /tmp/rom_release/* \
+              -R "${{ github.repository }}" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }})" \
+              --notes "If split into .partaa/.partab, rejoin before flashing: Linux/macOS/Termux: cat EvolutionX*.zip.part* > EvolutionX.zip | Windows CMD: copy /b EvolutionX*.zip.partaa + EvolutionX*.zip.partab EvolutionX.zip (Verify with SHA256SUMS.txt)" \
+              && exit 0 || sleep 15
+          done
+          exit 1
