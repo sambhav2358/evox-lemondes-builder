@@ -22,7 +22,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "evox-a17-gms-${{ github.run_number }}" -R "${{ github.repository }}" >/dev/null 2>&1; then
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/evox-a17-gms-${{ github.run_number }}")
+          if [ "$HTTP_CODE" = "200" ]; then
             echo ">>> ROM already released in Pass 1! Skipping Pass 2."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
@@ -71,19 +75,30 @@ jobs:
           git config --global user.email "builder@example.com"
           df -h / ~/evox
 
-      - name: Restore CCache from Previous Run (If Available)
+      - name: Restore Latest CCache from GitHub Releases (If Available)
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
-          if gh release view ccache-store -R "${{ github.repository }}" >/dev/null 2>&1; then
-            echo ">>> Found ccache-store release! Downloading..."
+          set -eo pipefail
+          LATEST_CACHE_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=30" | python3 -c "
+          import json, sys
+          rels = [
+              r for r in json.load(sys.stdin)
+              if r.get('tag_name', '').startswith('ccache-store')
+              and not r.get('draft')
+              and r.get('assets')
+          ]
+          print(rels[0]['tag_name'] if rels else '')
+          ")
+
+          if [ -n "$LATEST_CACHE_TAG" ]; then
+            echo ">>> Found latest ccache release: $LATEST_CACHE_TAG. Downloading..."
             DL_OK=0
             for i in 1 2 3; do
               rm -rf /tmp/ccache_dl
               mkdir -p /tmp/ccache_dl
-              if gh release download ccache-store -R "${{ github.repository }}" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
+              if gh release download "$LATEST_CACHE_TAG" -R "${{ github.repository }}" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
                 DL_OK=1
                 break
               fi
@@ -91,11 +106,11 @@ jobs:
               sleep 15
             done
             if [ "$DL_OK" -ne 1 ]; then
-              echo ">>> ERROR: Failed to download existing ccache-store after 3 attempts."
+              echo ">>> ERROR: Failed to download $LATEST_CACHE_TAG after 3 attempts."
               exit 1
             fi
             echo ">>> Extracting ccache into ~/evox/.ccache..."
-            cat /tmp/ccache_dl/ccache.tar.zst.* | tar --use-compress-program=unzstd -xf - -C ~/evox
+            LC_ALL=C cat /tmp/ccache_dl/ccache.tar.zst.* | tar --use-compress-program="zstd -d -T0" -xf - -C ~/evox
             rm -rf /tmp/ccache_dl
             ccache -d ~/evox/.ccache -s || true
           else
@@ -160,11 +175,11 @@ jobs:
           sudo mkswap /swapfile2
           sudo swapon -p 10 /swapfile2
 
-          # Configure CCache inside Btrfs workspace
+          # Configure CCache inside Btrfs workspace (18G cap keeps monthly updates single-pass & fast)
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
-          ccache -M 25G
+          ccache -M 18G
           ccache -o compression=true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
@@ -179,7 +194,7 @@ jobs:
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
             # Reclaim +20GB physical disk once soong_build & Kati finish and Ninja (10000+ targets) starts
-            if [ "$SWAP_SHRUNK" -eq 0 ] && tr '\r' '\n' < /tmp/build.log 2>/dev/null | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; then
+            if [ "$SWAP_SHRUNK" -eq 0 ] && tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -qE '\[[[:space:]]*[0-9]+% [0-9]+/[0-9]{5,}\]'; then
               echo ">>> Ninja compilation active! Shrinking /swapfile2 (28G -> 8G) to reclaim +20GB disk..."
               if sudo swapoff /swapfile2 2>/dev/null; then
                 sudo rm -f /swapfile2
@@ -192,7 +207,7 @@ jobs:
               fi
             fi
             echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}') ==="
-            tr '\r' '\n' < /tmp/build.log | tail -n 3 || true
+            tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 3 || true
           done
 
           set +e
@@ -211,48 +226,8 @@ jobs:
             echo ">>> Safe 4h30m cutoff reached. Saving ccache for next pass..."
           else
             echo "=== BUILD FAILED (exit $BUILD_STATUS) - LAST 80 LINES ==="
-            tr '\r' '\n' < /tmp/build.log | tail -n 80
+            tail -c 65536 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 80
             exit $BUILD_STATUS
-          fi
-
-      - name: Save CCache to GitHub Release (For Next Pass / Run)
-        if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true' && steps.compile.outputs.build_done != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          sudo swapoff /swapfile2 2>/dev/null || true
-          sudo rm -f /swapfile2
-          rm -rf ~/evox/out
-          sudo fstrim ~/evox 2>/dev/null || true
-
-          CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
-          if [ "$CCACHE_MB" -lt 100 ]; then
-            echo ">>> CCache only ${CCACHE_MB}MB; skipping upload to protect existing cache."
-            exit 0
-          fi
-
-          mkdir -p /tmp/ccache_out
-          tar --use-compress-program="zstd -T0 -3" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
-          ls -lh /tmp/ccache_out/
-
-          gh release delete ccache-store -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
-          sleep 5
-          UPLOAD_OK=0
-          for i in 1 2 3; do
-            if gh release create ccache-store /tmp/ccache_out/ccache.tar.zst.* \
-              -R "${{ github.repository }}" \
-              --title "CCache Store (Auto)" \
-              --notes "Intermediate compiler cache (Pass ${{ matrix.pass }})."; then
-              UPLOAD_OK=1
-              break
-            fi
-            echo ">>> CCache upload attempt $i failed, retrying in 15s..."
-            sleep 15
-          done
-          if [ "$UPLOAD_OK" -ne 1 ]; then
-            echo ">>> ERROR: Failed to upload ccache-store after 3 attempts."
-            exit 1
           fi
 
       - name: Upload Build Log on Failure
@@ -264,11 +239,12 @@ jobs:
           if-no-files-found: ignore
 
       - name: Prepare & Upload ROM Zip to GitHub Releases
+        id: rom_upload
         if: steps.check.outputs.skip != 'true' && steps.compile.outputs.build_done == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -eo pipefail
           sudo swapoff /swapfile2 2>/dev/null || true
           sudo rm -f /swapfile2
 
@@ -307,11 +283,87 @@ jobs:
 
           ls -lh /tmp/rom_release/
 
+          RELEASE_TAG="evox-a17-gms-${{ github.run_number }}"
           for i in 1 2 3; do
-            gh release create "evox-a17-gms-${{ github.run_number }}" /tmp/rom_release/* \
+            gh release delete "$RELEASE_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            sleep 3
+            if gh release create "$RELEASE_TAG" /tmp/rom_release/* \
               -R "${{ github.repository }}" \
               --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }})" \
-              --notes "If split into .partaa/.partab, rejoin before flashing: Linux/macOS/Termux: cat EvolutionX*.zip.part* > EvolutionX.zip | Windows CMD: copy /b EvolutionX*.zip.partaa + EvolutionX*.zip.partab EvolutionX.zip (Verify with SHA256SUMS.txt)" \
-              && exit 0 || sleep 15
+              --notes "If split into .partaa/.partab, rejoin before flashing: Linux/macOS/Termux: cat EvolutionX*.zip.part* > EvolutionX.zip | Windows CMD: copy /b EvolutionX*.zip.partaa + EvolutionX*.zip.partab EvolutionX.zip (Verify with SHA256SUMS.txt)"; then
+              exit 0
+            fi
+            echo ">>> ROM release upload attempt $i failed, retrying in 15s..."
+            sleep 15
           done
+          exit 1
+
+      - name: Save CCache to GitHub Release (Atomic Update - Runs After Cutoff & Full Builds)
+        if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_DONE: ${{ steps.compile.outputs.build_done }}
+          ROM_UPLOAD_OUTCOME: ${{ steps.rom_upload.outcome }}
+        run: |
+          set -eo pipefail
+          sudo swapoff /swapfile2 2>/dev/null || true
+          sudo rm -f /swapfile2 /tmp/rom_release/*
+          rm -rf /tmp/rom_release
+
+          # Delete everything in ~/evox except .ccache so disk is wide open for packing
+          find ~/evox -mindepth 1 -maxdepth 1 ! -name '.ccache' -exec rm -rf {} +
+          sudo fstrim -v ~/evox 2>/dev/null || true
+          df -h / ~/evox
+
+          CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
+          if [ "$CCACHE_MB" -lt 100 ]; then
+            echo ">>> CCache only ${CCACHE_MB}MB; skipping upload to protect existing cache."
+            exit 0
+          fi
+
+          mkdir -p /tmp/ccache_out
+          # Fast zstd level 1 (ccache already compresses objects internally)
+          tar --use-compress-program="zstd -T0 -1" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
+          ls -lh /tmp/ccache_out/
+
+          NEW_CACHE_TAG="ccache-store-${{ github.run_number }}-p${{ matrix.pass }}"
+          UPLOAD_OK=0
+          for i in 1 2 3; do
+            gh release delete "$NEW_CACHE_TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+            sleep 3
+            if gh release create "$NEW_CACHE_TAG" /tmp/ccache_out/ccache.tar.zst.* \
+              -R "${{ github.repository }}" \
+              --title "CCache Store (Build #${{ github.run_number }} Pass ${{ matrix.pass }})" \
+              --notes "Auto-saved compiler cache (${CCACHE_MB}MB, build_done=${BUILD_DONE})."; then
+              UPLOAD_OK=1
+              break
+            fi
+            echo ">>> CCache upload attempt $i failed, retrying in 15s..."
+            sleep 15
+          done
+
+          if [ "$UPLOAD_OK" -eq 1 ]; then
+            echo ">>> New cache safely uploaded as $NEW_CACHE_TAG. Pruning older cache releases..."
+            OLD_TAGS=$(gh api "repos/${{ github.repository }}/releases?per_page=30" | python3 -c "
+            import json, sys
+            keep = '$NEW_CACHE_TAG'
+            for r in json.load(sys.stdin):
+                t = r.get('tag_name', '')
+                if t.startswith('ccache-store') and t != keep:
+                    print(t)
+            ")
+            for t in $OLD_TAGS; do
+              echo ">>> Deleting old cache release: $t"
+              gh release delete "$t" -R "${{ github.repository }}" --yes --cleanup-tag || true
+            done
+            exit 0
+          fi
+
+          # If the ROM is already uploaded, don't fail the workflow over a post-build cache upload hiccup
+          if [ "$BUILD_DONE" = "true" ] && [ "$ROM_UPLOAD_OUTCOME" = "success" ]; then
+            echo ">>> WARNING: ROM already uploaded, but post-build ccache upload failed. Previous cache remains intact."
+            exit 0
+          fi
+
+          echo ">>> ERROR: Failed to upload $NEW_CACHE_TAG after 3 attempts (previous cache remains intact)."
           exit 1
