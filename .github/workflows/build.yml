@@ -90,6 +90,18 @@ jobs:
           set -e
           cd ~/evox
           sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := false' device/oneplus/lemonades/lineage_lemonades.mk
+
+          # Auto-fix missing fingerprint-service.oneplus (remap to .oplus if present, else strip)
+          if ! grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
+            if grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oplus"' device/ hardware/ vendor/ 2>/dev/null; then
+              echo ">>> Remapping fingerprint-service.oneplus -> fingerprint-service.oplus"
+              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i 's/android.hardware.biometrics.fingerprint-service.oneplus/android.hardware.biometrics.fingerprint-service.oplus/g'
+            else
+              echo ">>> Removing non-existent fingerprint-service.oneplus from device/oneplus/"
+              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.fingerprint-service.oneplus/d'
+            fi
+          fi
+
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
 
@@ -149,3 +161,4 @@ jobs:
             /home/runner/evox/out/target/product/lemonades/vbmeta.img
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          
