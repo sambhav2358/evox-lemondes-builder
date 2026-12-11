@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       pass1_mode:
-        description: "Pass 1 mode: normal (direct build) or sniper (cache remaining C/C++ + kernel + Soong graph for Pass 2)"
+        description: "Pass 1 mode: sniper (cache remaining middle C/C++ + kernel + Soong graph for Pass 2) or normal (direct build)"
         type: choice
         default: sniper
         options:
-          - normal
           - sniper
+          - normal
       sniper_order:
-        description: "Sniper C/C++ order: middle_first (hits uncached Chunks 8-15/cronet first), forward, or reverse"
+        description: "Sniper C/C++ order: middle_first (starts at Chunk 9/40% past #37), forward, or reverse"
         type: choice
         default: middle_first
         options:
@@ -175,90 +175,87 @@ jobs:
           git config --global lfs.concurrenttransfers 8
           df -h / ~/evox
 
-      - name: Repo Sync (-darwin Pruned) + Overlapped Cross-Account CCache & Soong Graph Download
+      - name: Repo Sync (-darwin Pruned) + One-Time Seed Fetch (Then Permanently Standalone)
         id: sync
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_SLUG: ${{ github.repository }}
-          UPSTREAM_CACHE_REPO: sambhav-2358/evox-lemonades-builder
+          INITIAL_SEED_REPO: sambhav-2358/evox-lemonades-builder
           RUN_NUM: ${{ github.run_number }}
         run: |
           set -eo pipefail
 
-          # Download newest ccache (checking both local repo and sambhav-2358/evox-lemonades-builder) + same-run soong-graph in background
+          # Check if this repo already has its own self-generated cache (ccache-store-self-*).
+          # If YES: use ONLY local cache forever (never queries INITIAL_SEED_REPO again).
+          # If NO: perform one-time initial seed pull from INITIAL_SEED_REPO.
           rm -rf /tmp/cache_from_repo /tmp/run_has_prev_pass /tmp/soong_graph_dl
           (
             set -eo pipefail
             RELS_JSON=$(gh api "repos/${REPO_SLUG}/releases?per_page=100")
-            LOCAL_PICK=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at",""), r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(f"{rels[0][0]}|{rels[0][1]}" if rels else "")')
-            LOCAL_TS="${LOCAL_PICK%%|*}"
-            LOCAL_TAG="${LOCAL_PICK#*|}"
-            SAME_RUN_PREV=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; pfx=f"ccache-store-{sys.argv[1]}-"; print("1" if any(r.get("tag_name","").startswith(pfx) and not r.get("draft") for r in json.load(sys.stdin)) else "")' "$RUN_NUM")
+            SELF_TAG=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at") or r.get("created_at") or "", r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store-self-") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(rels[0][1] if rels else "")')
+            SAME_RUN_PREV=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; pfx=(f"ccache-store-self-{sys.argv[1]}-", f"ccache-store-{sys.argv[1]}-"); print("1" if any(r.get("tag_name","").startswith(pfx) and not r.get("draft") for r in json.load(sys.stdin)) else "")' "$RUN_NUM")
             if [ "$SAME_RUN_PREV" = "1" ]; then
               touch /tmp/run_has_prev_pass
             fi
 
-            UP_JSON="[]"
-            UPSTREAM_PICK=""
-            if [ -n "$UPSTREAM_CACHE_REPO" ] && [ "$UPSTREAM_CACHE_REPO" != "$REPO_SLUG" ]; then
-              UP_JSON=$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${UPSTREAM_CACHE_REPO}/releases?per_page=30" 2>/dev/null || echo "[]")
-              UPSTREAM_PICK=$(printf '%s' "$UP_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at",""), r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(f"{rels[0][0]}|{rels[0][1]}" if rels else "")')
-            fi
-            UP_TS="${UPSTREAM_PICK%%|*}"
-            UP_TAG="${UPSTREAM_PICK#*|}"
-
-            SOURCE_REPO=""
-            TARGET_TAG=""
-            if [ -n "$UP_TAG" ] && { [ -z "$LOCAL_TAG" ] || [[ "$UP_TS" > "$LOCAL_TS" ]]; }; then
-              SOURCE_REPO="$UPSTREAM_CACHE_REPO"
-              TARGET_TAG="$UP_TAG"
-              echo ">>> [BG-CACHE] Newer cache found in ${SOURCE_REPO} ($TARGET_TAG @ $UP_TS)!"
-            elif [ -n "$LOCAL_TAG" ]; then
-              SOURCE_REPO="$REPO_SLUG"
-              TARGET_TAG="$LOCAL_TAG"
-              echo ">>> [BG-CACHE] Using local cache release: $TARGET_TAG ($LOCAL_TS)..."
-            fi
-
-            if [ -n "$TARGET_TAG" ]; then
+            if [ -n "$SELF_TAG" ]; then
+              echo ">>> [BG-CACHE] Standalone mode active! Using local cache: $SELF_TAG (other account ignored permanently)."
               DL_OK=0
               for i in 1 2 3; do
                 rm -rf /tmp/ccache_dl
                 mkdir -p /tmp/ccache_dl
-                if gh release download "$TARGET_TAG" -R "$SOURCE_REPO" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
+                if gh release download "$SELF_TAG" -R "$REPO_SLUG" -p "ccache.tar.zst.*" -D /tmp/ccache_dl; then
                   DL_OK=1
                   break
-                fi
-                # Fallback to direct public asset URLs via curl if cross-repo gh token hits any restriction
-                if [ "$SOURCE_REPO" = "$UPSTREAM_CACHE_REPO" ] && [ "$UP_JSON" != "[]" ]; then
-                  echo ">>> [BG-CACHE] gh download failed for upstream repo; falling back to direct curl..."
-                  URLS=$(printf '%s' "$UP_JSON" | python3 -c 'import json,sys; tag=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if r.get("tag_name")==tag]; print("\n".join(a["browser_download_url"] for r in rels for a in r.get("assets",[]) if a.get("name","").startswith("ccache.tar.zst.")))' "$TARGET_TAG")
-                  if [ -n "$URLS" ]; then
-                    ALL_OK=1
-                    while IFS= read -r u; do
-                      [ -z "$u" ] && continue
-                      fname=$(basename "$u")
-                      if ! curl -fSL --retry 3 --retry-delay 10 -o "/tmp/ccache_dl/$fname" "$u"; then
-                        ALL_OK=0
-                        break
-                      fi
-                    done <<< "$URLS"
-                    if [ "$ALL_OK" -eq 1 ] && ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
-                      DL_OK=1
-                      break
-                    fi
-                  fi
                 fi
                 echo ">>> [BG-CACHE] Download attempt $i failed, retrying in 15s..."
                 sleep 15
               done
               if [ "$DL_OK" -ne 1 ]; then
-                echo ">>> [BG-CACHE] ERROR: Failed to download $TARGET_TAG from $SOURCE_REPO after 3 attempts."
+                echo ">>> [BG-CACHE] ERROR: Failed to download local cache $SELF_TAG after 3 attempts."
                 exit 1
               fi
-              if [ "$SOURCE_REPO" = "$REPO_SLUG" ]; then
-                touch /tmp/cache_from_repo
+              touch /tmp/cache_from_repo
+            else
+              echo ">>> [BG-CACHE] First run without ccache-store-self-*. Doing ONE-TIME seed pull from ${INITIAL_SEED_REPO}..."
+              SEED_JSON=$(curl -fsSL --retry 3 --retry-delay 10 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30")
+              SEED_TAG=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at") or r.get("created_at") or "", r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(rels[0][1] if rels else "")')
+              if [ -z "$SEED_TAG" ]; then
+                echo ">>> [BG-CACHE] ERROR: No ccache-store* release found in ${INITIAL_SEED_REPO}."
+                exit 1
               fi
+              echo ">>> [BG-CACHE] One-time seed tag selected: ${SEED_TAG} (from ${INITIAL_SEED_REPO})"
+              SEED_ASSETS=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; tag=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if r.get("tag_name")==tag]; assets=sorted((a["name"], a["browser_download_url"]) for r in rels for a in r.get("assets",[]) if a.get("name","").startswith("ccache.tar.zst.")); print("\n".join(f"{n}\t{u}" for n,u in assets))' "$SEED_TAG")
+              if [ -z "$SEED_ASSETS" ]; then
+                echo ">>> [BG-CACHE] ERROR: No ccache.tar.zst.* assets found in ${SEED_TAG}."
+                exit 1
+              fi
+              DL_OK=0
+              for i in 1 2 3; do
+                rm -rf /tmp/ccache_dl
+                mkdir -p /tmp/ccache_dl
+                ALL_OK=1
+                while IFS=$'\t' read -r fname url; do
+                  [ -z "$url" ] && continue
+                  echo ">>> [BG-CACHE] Downloading seed asset: $fname..."
+                  if ! curl -fSL --retry 3 --retry-delay 10 -o "/tmp/ccache_dl/$fname" "$url"; then
+                    ALL_OK=0
+                    break
+                  fi
+                done <<< "$SEED_ASSETS"
+                if [ "$ALL_OK" -eq 1 ] && ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
+                  DL_OK=1
+                  break
+                fi
+                echo ">>> [BG-CACHE] One-time seed download attempt $i failed, retrying in 15s..."
+                sleep 15
+              done
+              if [ "$DL_OK" -ne 1 ]; then
+                echo ">>> [BG-CACHE] ERROR: Failed to download one-time seed $SEED_TAG after 3 attempts."
+                exit 1
+              fi
+              echo ">>> [BG-CACHE] One-time seed downloaded! Will save locally as ccache-store-self-* after this pass."
             fi
 
             # Check for cached Ninja graph from an earlier pass of this exact workflow run
@@ -373,7 +370,7 @@ jobs:
           CUSTOM_LOCALES :=
           MK
 
-          # Strip user-selected non-essential apps after product inheritance (keeps Chrome/WebView, Pixel Recorder & TalkBack/Accessibility)
+          # Strip user-selected non-essential apps from BOTH Soong (PRODUCT_PACKAGES) & Kati (keeps Chrome/WebView, Pixel Recorder & TalkBack/Accessibility)
           if [ -f build/make/core/product_config.mk ] && ! grep -q "CI_STRIP_PACKAGES" build/make/core/product_config.mk; then
             cat <<'MK' >> build/make/core/product_config.mk
 
@@ -397,6 +394,7 @@ jobs:
             AndroidAutoStubPrebuilt \
             PixelTips \
             TipsPrebuilt
+          PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))
           PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES))
           MK
             echo ">>> Applied non-essential app strip filter in build/make/core/product_config.mk"
@@ -441,7 +439,7 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80 + SKIP_SOONG_GRAPH early return in runSoong) & kati.go (runKatiBuild/runKatiPackage)
+          # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80), kati.go (runKatiBuild/runKatiPackage), and runSoong (or BuildSoong bit in build.go fallback)
           SOONG_SKIP_PATCHED=$(python3 - <<'PY'
           import pathlib, re, subprocess, sys
 
@@ -457,6 +455,7 @@ jobs:
 
           soong_go = pathlib.Path("build/soong/ui/build/soong.go")
           kati_go = pathlib.Path("build/soong/ui/build/kati.go")
+          build_go = pathlib.Path("build/soong/ui/build/build.go")
 
           # 1) Apply GOMEMLIMIT=30GiB / GOGC=80 to soong.go first
           mem_patched = False
@@ -483,58 +482,77 @@ jobs:
                           mem_patched = False
           sys.stderr.write(f">>> Soong GOMEMLIMIT=30GiB / GOGC=80 patch applied: {mem_patched}\n")
 
-          # 2) Apply SKIP_SOONG_GRAPH early returns to void functions runSoong, runKatiBuild, runKatiPackage
-          if not (soong_go.exists() and kati_go.exists()):
+          # 2) Apply SKIP_SOONG_GRAPH to Kati + Soong (Tier 1: runSoong in soong.go; Tier 2: clear BuildSoong bit in build.go)
+          if not (soong_go.exists() and kati_go.exists() and build_go.exists()):
               print("false")
               raise SystemExit(0)
 
           base_s = soong_go.read_text(errors="ignore")
           base_k = kati_go.read_text(errors="ignore")
+          base_b = build_go.read_text(errors="ignore")
 
-          def inject_skip(src, fn_name, pat):
+          def inject_void_skip(src, fn_name):
               if f"Skipping {fn_name}" in src:
                   return src, 1
-              def repl(m):
-                  hdr, ctx_v, cfg_v = m.group(1), m.group(2), m.group(3)
-                  return (
-                      f'{hdr}\n'
-                      f'\tif {cfg_v}.Environment().IsEnvTrue("SKIP_SOONG_GRAPH") {{\n'
-                      f'\t\t{ctx_v}.Println(">>> [SKIP_SOONG_GRAPH] Skipping {fn_name} (using cached Ninja graph)")\n'
-                      f'\t\treturn\n'
-                      f'\t}}'
-                  )
-              return re.subn(pat, repl, src, count=1)
+              m = re.search(rf'(?m)^func\s+{fn_name}\s*\(([^\)]*)\)\s*\{{', src)
+              if not m:
+                  return src, 0
+              params = m.group(1)
+              ctx_m = re.search(r'(\w+)\s+Context\b', params)
+              cfg_m = re.search(r'(\w+)\s+Config\b', params)
+              if not (ctx_m and cfg_m):
+                  return src, 0
+              ctx_v, cfg_v = ctx_m.group(1), cfg_m.group(1)
+              injected = (
+                  f'{m.group(0)}\n'
+                  f'\tif {cfg_v}.Environment().IsEnvTrue("SKIP_SOONG_GRAPH") {{\n'
+                  f'\t\t{ctx_v}.Println(">>> [SKIP_SOONG_GRAPH] Skipping {fn_name} (using cached Ninja graph)")\n'
+                  f'\t\treturn\n'
+                  f'\t}}'
+              )
+              return src[:m.start()] + injected + src[m.end():], 1
 
-          new_s, ns = inject_skip(
-              base_s,
-              "runSoong",
-              r'(?m)^(func\s+runSoong\(\s*(\w+)\s+Context\s*,\s*(\w+)\s+Config(?:\s*,[^\)]*)?\)\s*\{)',
-          )
-          new_k, nk1 = inject_skip(
-              base_k,
-              "runKatiBuild",
-              r'(?m)^(func\s+runKatiBuild\(\s*(\w+)\s+Context\s*,\s*(\w+)\s+Config(?:\s*,[^\)]*)?\)\s*\{)',
-          )
-          new_k, nk2 = inject_skip(
-              new_k,
-              "runKatiPackage",
-              r'(?m)^(func\s+runKatiPackage\(\s*(\w+)\s+Context\s*,\s*(\w+)\s+Config(?:\s*,[^\)]*)?\)\s*\{)',
-          )
+          new_k, nk1 = inject_void_skip(base_k, "runKatiBuild")
+          new_k, nk2 = inject_void_skip(new_k, "runKatiPackage")
+          new_s, ns = inject_void_skip(base_s, "runSoong")
+          new_b, nb = base_b, 0
 
-          if ns > 0 and nk1 > 0:
-              soong_go.write_text(new_s)
+          if ns == 0:
+              # Tier 2 fallback: clear BuildSoong bit cleanly at top of func Build(ctx Context, config Config, what int)
+              m = re.search(r'(?m)^func\s+Build\s*\(([^\)]*)\)\s*\{', base_b)
+              if m and "BuildSoong" in base_b:
+                  params = m.group(1)
+                  ctx_m = re.search(r'(\w+)\s+Context\b', params)
+                  cfg_m = re.search(r'(\w+)\s+Config\b', params)
+                  what_m = re.search(r'(\w+)\s+int\b', params)
+                  if ctx_m and cfg_m and what_m:
+                      ctx_v, cfg_v, what_v = ctx_m.group(1), cfg_m.group(1), what_m.group(1)
+                      injected = (
+                          f'{m.group(0)}\n'
+                          f'\tif {cfg_v}.Environment().IsEnvTrue("SKIP_SOONG_GRAPH") {{\n'
+                          f'\t\t{ctx_v}.Println(">>> [SKIP_SOONG_GRAPH] Clearing BuildSoong bit (using cached Ninja graph)")\n'
+                          f'\t\t{what_v} &^= BuildSoong\n'
+                          f'\t}}'
+                      )
+                      new_b = base_b[:m.start()] + injected + base_b[m.end():]
+                      nb = 1
+
+          if (ns > 0 or nb > 0) and nk1 > 0:
+              if ns > 0:
+                  soong_go.write_text(new_s)
+              if nb > 0:
+                  build_go.write_text(new_b)
               kati_go.write_text(new_k)
-              if gofmt_ok(soong_go) and gofmt_ok(kati_go):
-                  sys.stderr.write(f">>> Soong/Kati graph-skip patch applied (runSoong={ns}, runKatiBuild={nk1}, runKatiPackage={nk2})\n")
+              ok = gofmt_ok(kati_go) and (ns == 0 or gofmt_ok(soong_go)) and (nb == 0 or gofmt_ok(build_go))
+              if ok:
+                  sys.stderr.write(f">>> Soong/Kati graph-skip patch applied (runSoong={ns}, buildGoBit={nb}, runKatiBuild={nk1}, runKatiPackage={nk2})\n")
                   print("true")
                   raise SystemExit(0)
               soong_go.write_text(base_s)
+              build_go.write_text(base_b)
               kati_go.write_text(base_k)
           else:
-              sys.stderr.write(f">>> [WARN] Could not match runSoong/runKatiBuild signatures (ns={ns}, nk1={nk1}, nk2={nk2})\n")
-              for ln in base_s.splitlines():
-                  if "runSoong(" in ln:
-                      sys.stderr.write(f">>> [DEBUG] soong.go line: {ln.strip()}\n")
+              sys.stderr.write(f">>> [WARN] Could not apply graph-skip patch (ns={ns}, nb={nb}, nk1={nk1}, nk2={nk2})\n")
           print("false")
           PY
           )
@@ -637,7 +655,7 @@ jobs:
           sync
           sudo fstrim -v ~/evox || true
 
-          # Enable SKIP_SOONG_GRAPH=1 only if an earlier pass restored a valid Ninja graph AND soong/kati patched cleanly
+          # Enable SKIP_SOONG_GRAPH=1 only if an earlier pass restored a valid Ninja graph AND graph-skip patched cleanly
           SKIP_SOONG_GRAPH="0"
           if [ "$GRAPH_RESTORED" = "true" ] && [ "$SOONG_SKIP_PATCHED" = "true" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
             SKIP_SOONG_GRAPH="1"
@@ -809,20 +827,7 @@ jobs:
                 echo ">>> [SNIPER MODE] -t inputs yielded $OBJ_COUNT targets; running bulletproof ninja -n -v extractor..."
                 for FLAG_TRY in "-o usesphonyoutputs=yes" ""; do
                   "$NINJA_BIN" $FLAG_TRY -f "$COMBINED_NINJA" -n -v "$BUILD_TARGET" 2>>/tmp/ninja_inputs.err \
-                    | python3 -c '
-          import re, sys
-          seen = set()
-          pat = re.compile(r"(?:^|\s)-o\s+[\x27\"]?(out/[^\s\x27\"]+\.o)[\x27\"]?(?:\s|$)")
-          for line in sys.stdin:
-              if "clang" not in line or ".o" not in line:
-                  continue
-              m = pat.search(line)
-              if m:
-                  p = m.group(1)
-                  if p not in seen:
-                      seen.add(p)
-                      print(p)
-          ' > /tmp/evo_objs_raw.txt
+                    | python3 -c 'import re, sys; seen = set(); pat = re.compile(r"(?:^|\s)-o\s+[\x27\"]?(out/[^\s\x27\"]+\.o)[\x27\"]?(?:\s|$)"); [print(m.group(1)) for line in sys.stdin if "clang" in line and ".o" in line for m in [pat.search(line)] if m and m.group(1) not in seen and not seen.add(m.group(1))]' > /tmp/evo_objs_raw.txt
                   OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
                   if [ "$OBJ_COUNT" -ge 1000 ]; then
                     NINJA_FLAGS="$FLAG_TRY"
@@ -832,22 +837,7 @@ jobs:
               fi
 
               if [ "$OBJ_COUNT" -ge 1000 ]; then
-                SNIPER_ORDER="$SNIPER_ORDER" python3 - <<'PY'
-          import os
-          objs = [l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]
-          order = os.environ.get("SNIPER_ORDER", "middle_first")
-          rev = list(reversed(objs))
-          n = len(rev)
-          if order == "forward":
-              out = objs
-          elif order == "reverse":
-              out = rev
-          else:
-              # Middle-first: hits uncached Chunks 8-15 (cronet/mid-tree) first, then front, then back
-              a, b = int(n * 0.35), int(n * 0.75)
-              out = rev[a:b] + rev[b:] + rev[:a]
-          open("/tmp/evo_objs.txt", "w").write("\n".join(out) + ("\n" if out else ""))
-          PY
+                SNIPER_ORDER="$SNIPER_ORDER" python3 -c 'import os; objs=[l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]; order=os.environ.get("SNIPER_ORDER","middle_first"); rev=list(reversed(objs)); n=len(rev); a,b=int(n*0.40),int(n*0.80); out=objs if order=="forward" else (rev if order=="reverse" else rev[a:b]+rev[b:]+rev[:a]); open("/tmp/evo_objs.txt","w").write("\n".join(out)+("\n" if out else ""))'
                 OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
               fi
               set -e
@@ -1139,7 +1129,7 @@ jobs:
           done
           exit 1
 
-      - name: Save CCache to GitHub Release (Atomic Update + 422-Proof Retries + Time Guard)
+      - name: Save CCache to GitHub Release (Self-Tagged + Atomic Update + 422-Proof Retries)
         if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1198,7 +1188,8 @@ jobs:
           tar --use-compress-program="zstd -T0 -1" -cf - -C ~/evox .ccache | split -b 1800M - /tmp/ccache_out/ccache.tar.zst.
           ls -lh /tmp/ccache_out/
 
-          BASE_CACHE_TAG="ccache-store-${{ github.run_number }}-p${{ matrix.pass }}"
+          # Self-tagged so all subsequent passes & future runs stay 100% standalone
+          BASE_CACHE_TAG="ccache-store-self-${{ github.run_number }}-p${{ matrix.pass }}"
           FINAL_CACHE_TAG=""
           UPLOAD_OK=0
           for i in 1 2 3; do
@@ -1209,7 +1200,7 @@ jobs:
             if gh release create "$ATTEMPT_TAG" /tmp/ccache_out/ccache.tar.zst.* \
               -R "${{ github.repository }}" \
               --title "CCache Store (Build #${{ github.run_number }} Pass ${{ matrix.pass }})" \
-              --notes "Auto-saved compiler cache (${CCACHE_MB}MB, build_done=${BUILD_DONE})."; then
+              --notes "Auto-saved standalone compiler cache (${CCACHE_MB}MB, build_done=${BUILD_DONE})."; then
               FINAL_CACHE_TAG="$ATTEMPT_TAG"
               UPLOAD_OK=1
               break
@@ -1220,7 +1211,7 @@ jobs:
           done
 
           if [ "$UPLOAD_OK" -eq 1 ]; then
-            echo ">>> New cache safely uploaded as $FINAL_CACHE_TAG. Pruning older cache releases..."
+            echo ">>> New standalone cache safely uploaded as $FINAL_CACHE_TAG. Pruning older cache releases..."
             OLD_TAGS=$(gh api "repos/${{ github.repository }}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and r["tag_name"]!=keep))' "$FINAL_CACHE_TAG" || true)
             for t in $OLD_TAGS; do
               echo ">>> Deleting old cache release: $t"
