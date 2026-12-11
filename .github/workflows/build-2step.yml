@@ -219,7 +219,13 @@ jobs:
               touch /tmp/cache_from_repo
             else
               echo ">>> [BG-CACHE] First run without ccache-store-self-*. Doing ONE-TIME seed pull from ${INITIAL_SEED_REPO}..."
-              SEED_JSON=$(curl -fsSL --retry 3 --retry-delay 10 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30")
+              # Use authenticated API call first (avoids 60 req/hr shared runner IP rate limits), with unauthenticated fallback
+              SEED_JSON=$(curl -fsSL --retry 3 --retry-delay 10 \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30" 2>/dev/null \
+                || gh api "repos/${INITIAL_SEED_REPO}/releases?per_page=30" 2>/dev/null \
+                || curl -fsSL --retry 3 --retry-delay 10 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30")
               SEED_TAG=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at") or r.get("created_at") or "", r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(rels[0][1] if rels else "")')
               if [ -z "$SEED_TAG" ]; then
                 echo ">>> [BG-CACHE] ERROR: No ccache-store* release found in ${INITIAL_SEED_REPO}."
@@ -235,11 +241,18 @@ jobs:
               for i in 1 2 3; do
                 rm -rf /tmp/ccache_dl
                 mkdir -p /tmp/ccache_dl
+                if gh release download "$SEED_TAG" -R "$INITIAL_SEED_REPO" -p "ccache.tar.zst.*" -D /tmp/ccache_dl 2>/dev/null \
+                  && ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
+                  DL_OK=1
+                  break
+                fi
+                rm -rf /tmp/ccache_dl
+                mkdir -p /tmp/ccache_dl
                 ALL_OK=1
                 while IFS=$'\t' read -r fname url; do
                   [ -z "$url" ] && continue
                   echo ">>> [BG-CACHE] Downloading seed asset: $fname..."
-                  if ! curl -fSL --retry 3 --retry-delay 10 -o "/tmp/ccache_dl/$fname" "$url"; then
+                  if ! curl -fSL --retry 4 --retry-all-errors --retry-delay 10 -o "/tmp/ccache_dl/$fname" "$url"; then
                     ALL_OK=0
                     break
                   fi
