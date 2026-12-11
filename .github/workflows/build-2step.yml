@@ -219,33 +219,48 @@ jobs:
               touch /tmp/cache_from_repo
             else
               echo ">>> [BG-CACHE] First run without ccache-store-self-*. Doing ONE-TIME seed pull from ${INITIAL_SEED_REPO}..."
-              # Use authenticated API call first (avoids 60 req/hr shared runner IP rate limits), with unauthenticated fallback
-              SEED_JSON=$(curl -fsSL --retry 3 --retry-delay 10 \
+              SEED_JSON=$(curl -fsSL --retry 2 --retry-delay 5 \
                 -H "Authorization: Bearer $GH_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30" 2>/dev/null \
-                || gh api "repos/${INITIAL_SEED_REPO}/releases?per_page=30" 2>/dev/null \
-                || curl -fsSL --retry 3 --retry-delay 10 -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30")
-              SEED_TAG=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at") or r.get("created_at") or "", r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(rels[0][1] if rels else "")')
+                || curl -fsSL --retry 3 --retry-delay 10 \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${INITIAL_SEED_REPO}/releases?per_page=30" 2>/dev/null \
+                || true)
+              SEED_TAG=""
+              SEED_ASSETS=""
+              if [ -n "$SEED_JSON" ]; then
+                SEED_TAG=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; data=json.load(sys.stdin); rels=[(r.get("published_at") or r.get("created_at") or "", r["tag_name"]) for r in (data if isinstance(data,list) else []) if r.get("tag_name","").startswith("ccache-store") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(rels[0][1] if rels else "")' 2>/dev/null || true)
+                if [ -n "$SEED_TAG" ]; then
+                  SEED_ASSETS=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; tag=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if r.get("tag_name")==tag]; assets=sorted((a["name"], a["browser_download_url"]) for r in rels for a in r.get("assets",[]) if a.get("name","").startswith("ccache.tar.zst.")); print("\n".join(f"{n}\t{u}" for n,u in assets))' "$SEED_TAG" 2>/dev/null || true)
+                fi
+              fi
+
+              # Zero-rate-limit fallback: parse public GitHub Releases HTML directly if API was rate-limited
+              if [ -z "$SEED_TAG" ]; then
+                echo ">>> [BG-CACHE] API lookup returned no tag (possible rate limit); falling back to public Releases HTML..."
+                SEED_TAG=$(curl -fsSL --retry 3 --retry-delay 10 "https://github.com/${INITIAL_SEED_REPO}/releases" \
+                  | grep -oE "/${INITIAL_SEED_REPO}/releases/tag/ccache-store[^\"'<> ]+" \
+                  | head -n 1 | awk -F/ '{print $NF}' || true)
+              fi
               if [ -z "$SEED_TAG" ]; then
                 echo ">>> [BG-CACHE] ERROR: No ccache-store* release found in ${INITIAL_SEED_REPO}."
                 exit 1
               fi
               echo ">>> [BG-CACHE] One-time seed tag selected: ${SEED_TAG} (from ${INITIAL_SEED_REPO})"
-              SEED_ASSETS=$(printf '%s' "$SEED_JSON" | python3 -c 'import json,sys; tag=sys.argv[1]; rels=[r for r in json.load(sys.stdin) if r.get("tag_name")==tag]; assets=sorted((a["name"], a["browser_download_url"]) for r in rels for a in r.get("assets",[]) if a.get("name","").startswith("ccache.tar.zst.")); print("\n".join(f"{n}\t{u}" for n,u in assets))' "$SEED_TAG")
+              if [ -z "$SEED_ASSETS" ]; then
+                SEED_ASSETS=$(curl -fsSL --retry 3 --retry-delay 10 "https://github.com/${INITIAL_SEED_REPO}/releases/expanded_assets/${SEED_TAG}" \
+                  | grep -oE "/${INITIAL_SEED_REPO}/releases/download/${SEED_TAG}/ccache\.tar\.zst\.[^\"'<> ]+" \
+                  | sort -u \
+                  | awk '{n=$0; sub(/^.*\//,"",n); print n "\thttps://github.com" $0}' || true)
+              fi
               if [ -z "$SEED_ASSETS" ]; then
                 echo ">>> [BG-CACHE] ERROR: No ccache.tar.zst.* assets found in ${SEED_TAG}."
                 exit 1
               fi
+
               DL_OK=0
               for i in 1 2 3; do
-                rm -rf /tmp/ccache_dl
-                mkdir -p /tmp/ccache_dl
-                if gh release download "$SEED_TAG" -R "$INITIAL_SEED_REPO" -p "ccache.tar.zst.*" -D /tmp/ccache_dl 2>/dev/null \
-                  && ls /tmp/ccache_dl/ccache.tar.zst.* >/dev/null 2>&1; then
-                  DL_OK=1
-                  break
-                fi
                 rm -rf /tmp/ccache_dl
                 mkdir -p /tmp/ccache_dl
                 ALL_OK=1
@@ -383,35 +398,51 @@ jobs:
           CUSTOM_LOCALES :=
           MK
 
-          # Strip user-selected non-essential apps from BOTH Soong (PRODUCT_PACKAGES) & Kati (keeps Chrome/WebView, Pixel Recorder & TalkBack/Accessibility)
-          if [ -f build/make/core/product_config.mk ] && ! grep -q "CI_STRIP_PACKAGES" build/make/core/product_config.mk; then
-            cat <<'MK' >> build/make/core/product_config.mk
+          # Strip user-selected non-essential apps BEFORE readonly-product-vars so PRODUCT_PACKAGES is still writable
+          python3 - <<'PY'
+          import pathlib, re
 
-          # --- CI Non-Essential App Strip ---
-          CI_STRIP_PACKAGES := \
-            Aperture \
-            Glimpse \
-            Twelve \
-            Seedvault \
-            Updater \
-            Etar \
-            Recorder \
-            LineageRecorder \
-            EasterEgg \
-            Calculator \
-            ExactCalculator \
-            CalculatorGoogle \
-            CalculatorGooglePrebuilt \
-            AndroidAuto \
-            AndroidAutoStub \
-            AndroidAutoStubPrebuilt \
-            PixelTips \
-            TipsPrebuilt
-          PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))
-          PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES))
-          MK
-            echo ">>> Applied non-essential app strip filter in build/make/core/product_config.mk"
-          fi
+          p = pathlib.Path("build/make/core/product_config.mk")
+          if p.exists():
+              text = p.read_text(errors="ignore")
+              if "CI_STRIP_PACKAGES" not in text:
+                  m = re.search(
+                      r"(?m)^[ \t]*(?:\$\(call\s+readonly-product-vars\)|\.KATI_READONLY\s*:?=\s*[^\n]*(?:PRODUCT_PACKAGES|_product_var_list))",
+                      text,
+                  )
+                  if m:
+                      snippet = "\n".join([
+                          "# --- CI Non-Essential App Strip (before readonly-product-vars) ---",
+                          "CI_STRIP_PACKAGES := \\",
+                          "  Aperture \\",
+                          "  Glimpse \\",
+                          "  Twelve \\",
+                          "  Seedvault \\",
+                          "  Updater \\",
+                          "  Etar \\",
+                          "  Recorder \\",
+                          "  LineageRecorder \\",
+                          "  EasterEgg \\",
+                          "  Calculator \\",
+                          "  ExactCalculator \\",
+                          "  CalculatorGoogle \\",
+                          "  CalculatorGooglePrebuilt \\",
+                          "  AndroidAuto \\",
+                          "  AndroidAutoStub \\",
+                          "  AndroidAutoStubPrebuilt \\",
+                          "  PixelTips \\",
+                          "  TipsPrebuilt",
+                          "PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))",
+                          "ifneq ($(INTERNAL_PRODUCT),)",
+                          "PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES))",
+                          "endif",
+                          "",
+                      ])
+                      p.write_text(text[:m.start()] + snippet + text[m.start():])
+                      print(">>> Applied non-essential app strip filter before readonly lock in build/make/core/product_config.mk")
+                  else:
+                      print(">>> Skipped app strip filter (readonly lock marker not found; skipping safely)")
+          PY
 
           # Trim 100+ locales to English (en_US en_IN) safely without touching density tags
           python3 - <<'PY'
