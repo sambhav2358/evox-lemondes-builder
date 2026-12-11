@@ -693,10 +693,10 @@ jobs:
 
           # Trigger Sniper on the FIRST actual executing pass (works even if earlier passes auto-rerolled slow VMs)
           if [ "$PASS1_MODE" = "sniper" ] && [ "$GRAPH_RESTORED" != "true" ] && [ "$RUN_HAS_PREV_PASS" != "true" ] && [ "$MATRIX_PASS" -lt 6 ]; then
-            POST_RESERVE_MINS=20
+            POST_RESERVE_MINS=22
             USE_SNIPER="1"
           else
-            POST_RESERVE_MINS=16
+            POST_RESERVE_MINS=20
             USE_SNIPER="0"
           fi
 
