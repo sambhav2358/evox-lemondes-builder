@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       pass1_mode:
-        description: "Pass 1 mode: sniper (cache remaining middle C/C++ + kernel + Soong graph for Pass 2) or normal (direct build)"
+        description: "First real pass mode: sniper (cache remaining middle C/C++ + kernel + Soong graph for Pass 2) or normal (direct build)"
         type: choice
         default: sniper
         options:
           - sniper
           - normal
       sniper_order:
-        description: "Sniper C/C++ order: middle_first (starts at Chunk 9/40% past #37), forward, or reverse"
+        description: "Sniper C/C++ order: middle_first (starts at Chunk 11/50% past #37), forward, or reverse"
         type: choice
         default: middle_first
         options:
@@ -29,8 +29,17 @@ on:
         description: "Use D8 instead of R8 via SOONG_PARTIAL_COMPILE (saves 25-45m)"
         type: boolean
         default: true
+      min_vm_score:
+        description: "Minimum SHA512-16k VM score in kB/s (2200000 = S-TIER only, 2000000 = A-TIER Xeon+, 0 = keep any VM)"
+        type: choice
+        default: "2200000"
+        options:
+          - "2200000"
+          - "2000000"
+          - "1850000"
+          - "0"
       auto_reroll_slow_vm:
-        description: "Auto-skip slow VMs (<2.0M kB/s) in 20s to roll faster silicon on next pass (never skips final pass)"
+        description: "Auto-skip VMs below min_vm_score in 20s to roll faster silicon on next pass"
         type: boolean
         default: true
 
@@ -45,7 +54,7 @@ jobs:
       max-parallel: 1
       fail-fast: true
       matrix:
-        pass: [1, 2, 3, 4, 5, 6, 7, 8]
+        pass: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50]
 
     steps:
       - name: Check If ROM Already Built, Record Start Time & 15s VM Speed Probe
@@ -53,8 +62,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUTO_REROLL: ${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}
+          MIN_VM_SCORE: ${{ inputs.min_vm_score || '2200000' }}
           CUR_PASS: ${{ matrix.pass }}
-          MAX_PASS: 8
+          MAX_PASS: 50
         run: |
           echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
           HTTP_CODE=$(curl -s --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" \
@@ -62,7 +72,7 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/evox-a17-gms-${{ github.run_number }}")
           if [ "$HTTP_CODE" = "200" ]; then
-            echo ">>> ROM already released in an earlier pass! Skipping Pass ${CUR_PASS}."
+            echo ">>> ROM already released in an earlier pass! Skipping Pass ${CUR_PASS}/${MAX_PASS}."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -75,20 +85,29 @@ jobs:
             | awk '/^[[:space:]]*(sha512|evp)[[:space:]]/{gsub(/[^0-9.]/, "", $NF); print int($NF); exit}')
           SCORE=${SCORE:-0}
           STEAL=${STEAL:-0}
-          echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s"
 
-          if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 2000000 ]; }; then
-            echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected (<2.0M kB/s)!"
+          # Passes 1-47 enforce strict MIN_VM_SCORE (2.2M S-TIER); Passes 48-49 relax to 2.0M A-TIER safety net; Pass 50 runs unconditionally
+          REQ_SCORE="$MIN_VM_SCORE"
+          if [ "$CUR_PASS" -ge $((MAX_PASS - 2)) ] && [ "$CUR_PASS" -lt "$MAX_PASS" ] && [ "$REQ_SCORE" -gt 2000000 ]; then
+            REQ_SCORE=2000000
+          fi
+          echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s | Required: >=${REQ_SCORE} kB/s"
+
+          if [ "$REQ_SCORE" -gt 0 ] && { [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt "$REQ_SCORE" ]; }; }; then
+            echo ">>> [VM GRADE] [SKIP] Below threshold (<${REQ_SCORE} kB/s or high steal)!"
             if [ "$AUTO_REROLL" = "true" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
-              echo ">>> [VM AUTO-REROLL] Exiting green in 20s to roll a faster VM on Pass $((CUR_PASS + 1))..."
+              echo ">>> [VM AUTO-REROLL] Waiting 5s for host rotation, then rolling next VM on Pass $((CUR_PASS + 1))/${MAX_PASS}..."
+              sleep 5
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo ">>> Final pass or auto-reroll disabled — continuing on this VM."
           elif [ "$SCORE" -ge 2200000 ]; then
-            echo ">>> [VM GRADE] [S-TIER] Fast silicon — KEEP THIS RUNNER!"
-          elif [ "$SCORE" -gt 0 ]; then
+            echo ">>> [VM GRADE] [S-TIER] Fast silicon (>=2.2M kB/s) — KEEP THIS RUNNER!"
+          elif [ "$SCORE" -ge 2000000 ]; then
             echo ">>> [VM GRADE] [A-TIER] Healthy fast runner (>=2.0M kB/s) — KEEP!"
+          elif [ "$SCORE" -gt 0 ]; then
+            echo ">>> [VM GRADE] [B-TIER] Acceptable runner — KEEP!"
           else
             echo ">>> [VM GRADE] [UNKNOWN] Probe returned 0 — continuing normally."
           fi
@@ -399,6 +418,7 @@ jobs:
           GRAPH_RESTORED: ${{ steps.sync.outputs.graph_restored }}
           RUN_HAS_PREV_PASS: ${{ steps.sync.outputs.run_has_prev_pass }}
           MATRIX_PASS: ${{ matrix.pass }}
+          MAX_PASS: 50
           REPO_SLUG: ${{ github.repository }}
           RUN_NUM: ${{ github.run_number }}
         run: |
@@ -411,11 +431,13 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$HOME/evox/.ccache"
 
-          # Device base flags (full GMS enabled)
-          sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' device/oneplus/lemonades/lineage_lemonades.mk
-
-          # Append proven dexpreopt trim (verify filter skips heavy AOT dex2oat on CI; phone auto-optimizes on charge)
-          cat <<'MK' >> device/oneplus/lemonades/lineage_lemonades.mk
+          apply_device_flags() {
+            local mk="device/oneplus/lemonades/lineage_lemonades.mk"
+            if ! grep -q "WITH_GMS := true" "$mk"; then
+              sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' "$mk"
+            fi
+            if ! grep -q "DONT_DEXPREOPT_PREBUILTS" "$mk"; then
+              cat <<'MK' >> "$mk"
 
           # --- CI Speed & Resource Optimizations ---
           DONT_DEXPREOPT_PREBUILTS := true
@@ -426,8 +448,11 @@ jobs:
           PRODUCT_ART_TARGET_INCLUDE_DEBUG_BUILD := false
           CUSTOM_LOCALES :=
           MK
+            fi
+          }
+          apply_device_flags
 
-          # Strip user-selected non-essential apps BEFORE readonly-product-vars so PRODUCT_PACKAGES is still writable
+          # Strip user-selected non-essential apps BEFORE readonly-product-vars (uses PRODUCT_PACKAGES only; avoids obsolete PRODUCTS.*.PRODUCT_PACKAGES)
           python3 - <<'PY'
           import pathlib, re
 
@@ -462,9 +487,6 @@ jobs:
                           "  PixelTips \\",
                           "  TipsPrebuilt",
                           "PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))",
-                          "ifneq ($(INTERNAL_PRODUCT),)",
-                          "PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_PACKAGES))",
-                          "endif",
                           "",
                       ])
                       p.write_text(text[:m.start()] + snippet + text[m.start():])
@@ -514,7 +536,7 @@ jobs:
 
           # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80), kati.go (runKatiBuild/runKatiPackage), and runSoong (or BuildSoong bit in build.go fallback)
           SOONG_SKIP_PATCHED=$(python3 - <<'PY'
-          import pathlib, re, subprocess, sys
+          import glob, pathlib, re, subprocess, sys
 
           gofmt = pathlib.Path("prebuilts/go/linux-x86/bin/gofmt")
           def gofmt_ok(path):
@@ -555,8 +577,14 @@ jobs:
                           mem_patched = False
           sys.stderr.write(f">>> Soong GOMEMLIMIT=30GiB / GOGC=80 patch applied: {mem_patched}\n")
 
-          # 2) Apply SKIP_SOONG_GRAPH to Kati + Soong (Tier 1: runSoong in soong.go; Tier 2: clear BuildSoong bit in build.go)
+          # 2) Verify Go helper methods exist before patching SKIP_SOONG_GRAPH
           if not (soong_go.exists() and kati_go.exists() and build_go.exists()):
+              print("false")
+              raise SystemExit(0)
+
+          all_ui_go = "\n".join(pathlib.Path(f).read_text(errors="ignore") for f in glob.glob("build/soong/ui/build/*.go"))
+          if "IsEnvTrue(" not in all_ui_go or "Println(" not in all_ui_go:
+              sys.stderr.write(">>> [WARN] Expected IsEnvTrue/Println helpers not found in build/soong/ui/build; skipping graph-skip patch safely.\n")
               print("false")
               raise SystemExit(0)
 
@@ -712,6 +740,8 @@ jobs:
 
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
+          # Re-verify device flags in case breakfast/roomservice re-synced device/oneplus/lemonades
+          apply_device_flags
 
           # Override any CCACHE_DIR/CCACHE_MAXSIZE/direct_mode/sloppiness changes made by Evolution X envsetup/breakfast
           export BUILD_HOSTNAME=gh-builder
@@ -764,8 +794,8 @@ jobs:
           CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
 
-          # Trigger Sniper on the FIRST actual executing pass (works even if earlier passes auto-rerolled slow VMs)
-          if [ "$PASS1_MODE" = "sniper" ] && [ "$GRAPH_RESTORED" != "true" ] && [ "$RUN_HAS_PREV_PASS" != "true" ] && [ "$MATRIX_PASS" -lt 8 ]; then
+          # Trigger Sniper on the FIRST actual executing pass (carries over automatically if earlier passes rerolled dud VMs)
+          if [ "$PASS1_MODE" = "sniper" ] && [ "$GRAPH_RESTORED" != "true" ] && [ "$RUN_HAS_PREV_PASS" != "true" ] && [ "$MATRIX_PASS" -lt "$MAX_PASS" ]; then
             POST_RESERVE_MINS=22
             USE_SNIPER="1"
           else
@@ -780,7 +810,7 @@ jobs:
             COMPILE_MINS=240
           fi
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
-          echo ">>> Dynamic Timer: Pass=${MATRIX_PASS} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} (${SNIPER_ORDER}) | SkipSoong=${SKIP_SOONG_GRAPH} | CacheBefore=${CCACHE_BEFORE}MB"
+          echo ">>> Dynamic Timer: Pass=${MATRIX_PASS}/${MAX_PASS} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Target=${BUILD_TARGET} | Sniper=${USE_SNIPER} (${SNIPER_ORDER}) | SkipSoong=${SKIP_SOONG_GRAPH} | CacheBefore=${CCACHE_BEFORE}MB"
 
           echo "ccache_before=${CCACHE_BEFORE}" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
@@ -910,7 +940,7 @@ jobs:
               fi
 
               if [ "$OBJ_COUNT" -ge 1000 ]; then
-                SNIPER_ORDER="$SNIPER_ORDER" python3 -c 'import os; objs=[l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]; order=os.environ.get("SNIPER_ORDER","middle_first"); rev=list(reversed(objs)); n=len(rev); a,b=int(n*0.40),int(n*0.80); out=objs if order=="forward" else (rev if order=="reverse" else rev[a:b]+rev[b:]+rev[:a]); open("/tmp/evo_objs.txt","w").write("\n".join(out)+("\n" if out else ""))'
+                SNIPER_ORDER="$SNIPER_ORDER" python3 -c 'import os; objs=[l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]; order=os.environ.get("SNIPER_ORDER","middle_first"); rev=list(reversed(objs)); n=len(rev); a,b=int(n*0.50),int(n*0.85); out=objs if order=="forward" else (rev if order=="reverse" else rev[a:b]+rev[b:]+rev[:a]); open("/tmp/evo_objs.txt","w").write("\n".join(out)+("\n" if out else ""))'
                 OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
               fi
               set -e
