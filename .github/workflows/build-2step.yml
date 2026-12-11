@@ -30,7 +30,7 @@ on:
         type: boolean
         default: true
       auto_reroll_slow_vm:
-        description: "Auto-skip slow VMs (<1.85M kB/s) in 20s to roll faster silicon on next pass (never skips final pass)"
+        description: "Auto-skip slow VMs (<2.0M kB/s) in 20s to roll faster silicon on next pass (never skips final pass)"
         type: boolean
         default: true
 
@@ -45,7 +45,7 @@ jobs:
       max-parallel: 1
       fail-fast: true
       matrix:
-        pass: [1, 2, 3, 4, 5, 6]
+        pass: [1, 2, 3, 4, 5, 6, 7, 8]
 
     steps:
       - name: Check If ROM Already Built, Record Start Time & 15s VM Speed Probe
@@ -54,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUTO_REROLL: ${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}
           CUR_PASS: ${{ matrix.pass }}
-          MAX_PASS: 6
+          MAX_PASS: 8
         run: |
           echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
           HTTP_CODE=$(curl -s --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" \
@@ -77,8 +77,8 @@ jobs:
           STEAL=${STEAL:-0}
           echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s"
 
-          if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 1850000 ]; }; then
-            echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected (<1.85M kB/s)!"
+          if [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt 2000000 ]; }; then
+            echo ">>> [VM GRADE] [DUD-WARNING] Slower/throttled VM detected (<2.0M kB/s)!"
             if [ "$AUTO_REROLL" = "true" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
               echo ">>> [VM AUTO-REROLL] Exiting green in 20s to roll a faster VM on Pass $((CUR_PASS + 1))..."
               echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -88,7 +88,7 @@ jobs:
           elif [ "$SCORE" -ge 2200000 ]; then
             echo ">>> [VM GRADE] [S-TIER] Fast silicon — KEEP THIS RUNNER!"
           elif [ "$SCORE" -gt 0 ]; then
-            echo ">>> [VM GRADE] [A-TIER] Healthy fast runner — KEEP!"
+            echo ">>> [VM GRADE] [A-TIER] Healthy fast runner (>=2.0M kB/s) — KEEP!"
           else
             echo ">>> [VM GRADE] [UNKNOWN] Probe returned 0 — continuing normally."
           fi
@@ -122,22 +122,51 @@ jobs:
           done
           wait
 
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            btrfs-progs ccache eatmydata gh bc bison build-essential curl flex \
+          # Remove flaky pre-installed 3rd-party apt repos (Microsoft/Chrome/Docker/etc.) while preserving official Ubuntu sources
+          for f in /etc/apt/sources.list.d/*; do
+            [ -f "$f" ] || continue
+            if ! grep -qi "ubuntu\.com" "$f" 2>/dev/null; then
+              sudo rm -f "$f"
+            fi
+          done
+
+          APT_PKGS="btrfs-progs ccache eatmydata bc bison build-essential curl flex \
             g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick \
             lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev \
             liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev \
             libxml2 libxml2-utils lzop pngcrush rsync schedtool \
-            squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates
+            squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates"
+          if ! command -v gh >/dev/null 2>&1; then
+            APT_PKGS="gh $APT_PKGS"
+          fi
+
+          APT_OK=0
+          for i in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=5 update \
+              && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing $APT_PKGS; then
+              APT_OK=1
+              break
+            fi
+            echo ">>> apt-get attempt $i failed; retrying in 10s..."
+            sleep 10
+          done
+          if [ "$APT_OK" -ne 1 ]; then
+            echo ">>> ERROR: apt-get install failed after 3 attempts."
+            exit 1
+          fi
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
           gh --version
 
           # 36GB zstd ZRAM (highest compression ratio keeps more uncompressed RAM free under 26Gi+ soong_build heap)
           if ! sudo modprobe zram 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            for i in 1 2 3; do
+              if sudo apt-get -o Acquire::Retries=5 update \
+                && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+                break
+              fi
+              sleep 10
+            done
             sudo apt-get clean
             sudo rm -rf /var/lib/apt/lists/*
             sudo modprobe zram
@@ -736,7 +765,7 @@ jobs:
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
 
           # Trigger Sniper on the FIRST actual executing pass (works even if earlier passes auto-rerolled slow VMs)
-          if [ "$PASS1_MODE" = "sniper" ] && [ "$GRAPH_RESTORED" != "true" ] && [ "$RUN_HAS_PREV_PASS" != "true" ] && [ "$MATRIX_PASS" -lt 6 ]; then
+          if [ "$PASS1_MODE" = "sniper" ] && [ "$GRAPH_RESTORED" != "true" ] && [ "$RUN_HAS_PREV_PASS" != "true" ] && [ "$MATRIX_PASS" -lt 8 ]; then
             POST_RESERVE_MINS=22
             USE_SNIPER="1"
           else
