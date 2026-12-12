@@ -4,30 +4,33 @@ on:
   workflow_dispatch:
     inputs:
       pass1_mode:
-        description: "First real pass mode: sniper (cache remaining middle C/C++ + kernel + Soong graph for Pass 2) or normal (direct build)"
+        description: "Stage 1 mode: sniper (compile only uncached C/C++ + bootimage, then auto-chain to S-Tier ROM build) or normal (direct S-Tier ROM build)"
         type: choice
         default: sniper
         options:
           - sniper
           - normal
       sniper_order:
-        description: "Sniper C/C++ order (used only if pass1_mode=sniper): middle_first (starts at 50%-85%, then 85%-100%, then 0%-50%), forward, or reverse"
+        description: "Sniper C/C++ order (used only if pass1_mode=sniper): uncached_only (*R depfile scanner + heavyweights first), middle_first, forward, or reverse"
         type: choice
-        default: middle_first
+        default: uncached_only
         options:
+          - uncached_only
           - middle_first
           - forward
           - reverse
       ccache_size_gb:
-        description: "Max CCache size in GB (33G at zstd:7 holds ~38-40G of old zstd:3 objects safely with mid-build shedding)"
+        description: "Max CCache size in GB (50G fits 42.1GB union + remaining ~7.9GB uncached objects with zero eviction)"
         type: choice
-        default: "33"
+        default: "50"
         options:
-          - "33"
-          - "28"
+          - "50"
+          - "45"
+          - "40"
           - "36"
+          - "33"
       ccache_mode:
-        description: "CCache mode: auto (write on Sniper/unfilled cache; read_only + dynamic shedding on Normal pass once >=95% full or after Pass 1), write, or read_only"
+        description: "CCache mode: auto (write on Sniper; read_only + relatime wave pruning on Final ROM pass), write, or read_only"
         type: choice
         default: auto
         options:
@@ -49,8 +52,17 @@ on:
         description: "Use D8 instead of R8 via SOONG_PARTIAL_COMPILE (saves 25-45m)"
         type: boolean
         default: true
+      sniper_min_vm_score:
+        description: "Stage 1 (Sniper) minimum SHA512-16k VM score in kB/s (2000000 = A-TIER+ recommended so Sniper starts fast; 2200000 = S-TIER only)"
+        type: choice
+        default: "2000000"
+        options:
+          - "2000000"
+          - "2200000"
+          - "1850000"
+          - "0"
       min_vm_score:
-        description: "Minimum SHA512-16k VM score in kB/s (2200000 = S-TIER only, 2000000 = A-TIER Xeon+, 0 = keep any VM)"
+        description: "Stage 2 (Final ROM Build) minimum SHA512-16k VM score in kB/s (2200000 = STRICT S-TIER ONLY across passes 1-99)"
         type: choice
         default: "2200000"
         options:
@@ -59,7 +71,7 @@ on:
           - "1850000"
           - "0"
       auto_reroll_slow_vm:
-        description: "Auto-skip VMs below min_vm_score in 20s to roll faster silicon on next pass"
+        description: "Auto-skip VMs below required score in 20s to roll faster silicon on next pass (up to 100 tries)"
         type: boolean
         default: true
 
@@ -74,27 +86,62 @@ jobs:
       max-parallel: 1
       fail-fast: true
       matrix:
-        pass: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50]
+        pass: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
 
     steps:
-      - name: Check If ROM Already Built, Record Start Time & 15s VM Speed Probe
+      - name: Check Stage/ROM Status, Record Start Time & 15s VM Speed Probe
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUTO_REROLL: ${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}
-          MIN_VM_SCORE: ${{ inputs.min_vm_score || '2200000' }}
+          PASS1_MODE: ${{ inputs.pass1_mode || 'sniper' }}
+          SNIPER_MIN_VM_SCORE: ${{ inputs.sniper_min_vm_score || '2000000' }}
+          ROM_MIN_VM_SCORE: ${{ inputs.min_vm_score || '2200000' }}
           CUR_PASS: ${{ matrix.pass }}
-          MAX_PASS: 50
+          MAX_PASS: 100
+          RUN_NUM: ${{ github.run_number }}
         run: |
           echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
-          HTTP_CODE=$(curl -s --retry 3 --retry-delay 5 -o /dev/null -w "%{http_code}" \
+
+          RELS_JSON=$(curl -fsSL --retry 3 --retry-delay 5 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/evox-a17-gms-${{ github.run_number }}")
-          if [ "$HTTP_CODE" = "200" ]; then
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" 2>/dev/null || echo "[]")
+
+          STATUS_LINE=$(printf '%s' "$RELS_JSON" | python3 -c '
+          import json, sys
+          run_num = sys.argv[1]
+          data = json.load(sys.stdin)
+          rels = data if isinstance(data, list) else []
+          pfx = (f"ccache-store-self-{run_num}-", f"ccache-store-{run_num}-")
+          rom_done = any(r.get("tag_name") == f"evox-a17-gms-{run_num}" and not r.get("draft") for r in rels)
+          stage1_done = any(
+              (r.get("tag_name", "").startswith(pfx) or r.get("tag_name") == f"sniper-done-{run_num}")
+              and not r.get("draft")
+              for r in rels
+          )
+          print(f"{1 if rom_done else 0} {1 if stage1_done else 0}")
+          ' "$RUN_NUM" 2>/dev/null || echo "0 0")
+
+          ROM_DONE=$(echo "$STATUS_LINE" | awk '{print $1}')
+          STAGE1_DONE=$(echo "$STATUS_LINE" | awk '{print $2}')
+
+          if [ "$ROM_DONE" = "1" ]; then
             echo ">>> ROM already released in an earlier pass! Skipping Pass ${CUR_PASS}/${MAX_PASS}."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          if [ "$PASS1_MODE" = "sniper" ] && [ "$STAGE1_DONE" != "1" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
+            ACTIVE_STAGE="sniper"
+            REQ_SCORE="$SNIPER_MIN_VM_SCORE"
+            if [ "$CUR_PASS" -ge $((MAX_PASS - 2)) ] && [ "$CUR_PASS" -lt "$MAX_PASS" ] && [ "$REQ_SCORE" -gt 2000000 ]; then
+              REQ_SCORE=2000000
+            fi
+          else
+            ACTIVE_STAGE="rom"
+            # Stage 2 (Final ROM Build): STRICT S-TIER ONLY across passes 1..99 (zero relaxation to A-Tier!)
+            REQ_SCORE="$ROM_MIN_VM_SCORE"
           fi
 
           # 15-second instant VM silicon & CPU speed probe (wall-clock SHA-512, immune to SHA-NI skew)
@@ -106,22 +153,17 @@ jobs:
           SCORE=${SCORE:-0}
           STEAL=${STEAL:-0}
 
-          # Passes 1-47 enforce strict MIN_VM_SCORE (2.2M S-TIER); Passes 48-49 relax to 2.0M A-TIER safety net; Pass 50 runs unconditionally
-          REQ_SCORE="$MIN_VM_SCORE"
-          if [ "$CUR_PASS" -ge $((MAX_PASS - 2)) ] && [ "$CUR_PASS" -lt "$MAX_PASS" ] && [ "$REQ_SCORE" -gt 2000000 ]; then
-            REQ_SCORE=2000000
-          fi
-          echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s | Required: >=${REQ_SCORE} kB/s"
+          echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | Stage: ${ACTIVE_STAGE^^} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s | Required: >=${REQ_SCORE} kB/s"
 
           if [ "$REQ_SCORE" -gt 0 ] && { [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt "$REQ_SCORE" ]; }; }; then
-            echo ">>> [VM GRADE] [SKIP] Below threshold (<${REQ_SCORE} kB/s or high steal)!"
+            echo ">>> [VM GRADE] [SKIP] Below ${ACTIVE_STAGE^^} threshold (<${REQ_SCORE} kB/s or high steal)!"
             if [ "$AUTO_REROLL" = "true" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
-              echo ">>> [VM AUTO-REROLL] Waiting 5s for host rotation, then rolling next VM on Pass $((CUR_PASS + 1))/${MAX_PASS}..."
-              sleep 5
+              echo ">>> [VM AUTO-REROLL] Waiting 10s for host rotation, then rolling next VM on Pass $((CUR_PASS + 1))/${MAX_PASS}..."
+              sleep 10
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo ">>> Final pass or auto-reroll disabled — continuing on this VM."
+            echo ">>> Final pass (${MAX_PASS}/${MAX_PASS}) or auto-reroll disabled — continuing on this VM."
           elif [ "$SCORE" -ge 2200000 ]; then
             echo ">>> [VM GRADE] [S-TIER] Fast silicon (>=2.2M kB/s) — KEEP THIS RUNNER!"
           elif [ "$SCORE" -ge 2000000 ]; then
@@ -131,13 +173,15 @@ jobs:
           else
             echo ">>> [VM GRADE] [UNKNOWN] Probe returned 0 — continuing normally."
           fi
+          echo "active_stage=${ACTIVE_STAGE}" >> "$GITHUB_OUTPUT"
+          echo "stage1_done=$([ "$STAGE1_DONE" = "1" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Builder Repo
         if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
-      - name: Deep Safe Cleanup, Partition Headroom, 36GB zstd ZRAM, MGLRU & compress-force Btrfs
+      - name: Deep Safe Cleanup, 36GB zstd ZRAM, Relatime Btrfs, Scanner Build & Self-Tests
         if: steps.check.outputs.skip != 'true'
         run: |
           set -e
@@ -164,7 +208,7 @@ jobs:
           done
           wait
 
-          # Remove flaky pre-installed 3rd-party apt repos (Microsoft/Chrome/Docker/etc.) while preserving official Ubuntu sources
+          # Remove flaky pre-installed 3rd-party apt repos while preserving official Ubuntu sources
           for f in /etc/apt/sources.list.d/*; do
             [ -f "$f" ] || continue
             if ! grep -qi "ubuntu\.com" "$f" 2>/dev/null; then
@@ -176,7 +220,7 @@ jobs:
             g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick \
             lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev \
             liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev \
-            libxml2 libxml2-utils lzop pngcrush rsync schedtool \
+            libxml2 libxml2-utils libzstd-dev lzop pngcrush rsync schedtool \
             squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates"
           if ! command -v gh >/dev/null 2>&1; then
             APT_PKGS="gh $APT_PKGS"
@@ -197,7 +241,7 @@ jobs:
             exit 1
           fi
 
-          # Post-apt safe OS trimming (docs, manuals, non-English locales, rotated logs, caches)
+          # Post-apt safe OS trimming
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/* \
             /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/lintian/* \
@@ -207,7 +251,7 @@ jobs:
           sudo journalctl --vacuum-size=1M 2>/dev/null || true
           gh --version
 
-          # Reclaim ext4 root-reserved blocks safely (5% -> 1% keeps ~700MB safety margin for root daemons, unlocks ~3GB for runner)
+          # Reclaim ext4 root-reserved blocks safely (5% -> 1%)
           ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || true)
           if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
             sudo tune2fs -m 1 "$ROOT_DEV" 2>/dev/null || true
@@ -217,7 +261,7 @@ jobs:
             sudo tune2fs -m 0 "$MNT_DEV" 2>/dev/null || true
           fi
 
-          # 36GB zstd ZRAM (highest compression ratio keeps more uncompressed RAM free under 26Gi+ soong_build heap)
+          # 36GB zstd ZRAM
           if ! sudo modprobe zram 2>/dev/null; then
             for i in 1 2 3; do
               if sudo apt-get -o Acquire::Retries=5 update \
@@ -234,7 +278,7 @@ jobs:
           sudo mkswap "$ZDEV"
           sudo swapon -p 100 "$ZDEV"
 
-          # Now that 36GB ZRAM is active, remove pre-existing disk swapfile(s) to reclaim +2-4GB physical disk
+          # Remove pre-existing disk swapfile(s) once 36GB ZRAM is active
           if swapon --show=NAME --noheadings 2>/dev/null | grep -q zram; then
             for sf in $(swapon --show=NAME,TYPE --noheadings 2>/dev/null | awk '$2=="file"{print $1}'); do
               echo ">>> Removing default disk swapfile: $sf"
@@ -255,13 +299,292 @@ jobs:
             vm.dirty_expire_centisecs=6000 \
             2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
 
-          # 250GB sparse Btrfs loopback with compress-force=zstd:3 (compresses .o/.so/.dex/APK outputs +4-7GB harder; relies on explicit sync+fstrim)
+          # 250GB sparse Btrfs loopback with compress-force=zstd:3 + relatime (enables wave-based selective ccache pruning on Stage 2)
           sudo truncate -s 250G /btrfs_build.img
           sudo mkfs.btrfs -q /btrfs_build.img
           mkdir -p ~/evox
-          sudo mount -o loop,compress-force=zstd:3,noatime,commit=120,ssd,space_cache=v2 /btrfs_build.img ~/evox \
-            || sudo mount -o loop,compress-force=zstd:3,noatime /btrfs_build.img ~/evox
+          sudo mount -o loop,compress-force=zstd:3,relatime,commit=120,ssd,space_cache=v2 /btrfs_build.img ~/evox \
+            || sudo mount -o loop,compress-force=zstd:3,relatime /btrfs_build.img ~/evox
           sudo chown -R $USER:$USER ~/evox
+
+          # Compile fast multi-threaded C *R depfile scanner (extracts exact out/.../*.o targets from ccache *R files with O_NOATIME)
+          cat <<'CEOF' > /tmp/ccache_obj_scanner.c
+          #define _GNU_SOURCE
+          #include <dirent.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include <zstd.h>
+
+          static char **g_paths = NULL;
+          static size_t g_count = 0;
+          static size_t g_cap = 0;
+          static size_t g_next = 0;
+
+          static inline int is_path_char(unsigned char c) {
+              return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || c == '/' || c == '.' ||
+                     c == '_' || c == '-' || c == '+' || c == '@' || c == ',';
+          }
+
+          static void add_path(const char *p) {
+              if (g_count == g_cap) {
+                  size_t ncap = g_cap ? g_cap * 2 : 65536;
+                  char **np = (char **)realloc(g_paths, ncap * sizeof(char *));
+                  if (!np) return;
+                  g_paths = np;
+                  g_cap = ncap;
+              }
+              char *dup = strdup(p);
+              if (dup) g_paths[g_count++] = dup;
+          }
+
+          static void collect_files(const char *dir) {
+              DIR *d = opendir(dir);
+              if (!d) return;
+              struct dirent *de;
+              char full[4096];
+              while ((de = readdir(d)) != NULL) {
+                  const char *name = de->d_name;
+                  if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+                  if (strcmp(name, "tmp") == 0) continue;
+                  int n = snprintf(full, sizeof(full), "%s/%s", dir, name);
+                  if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+                  struct stat st;
+                  if (lstat(full, &st) != 0) continue;
+                  if (S_ISDIR(st.st_mode)) {
+                      collect_files(full);
+                  } else if (S_ISREG(st.st_mode)) {
+                      size_t len = strlen(name);
+                      if (len > 10 && name[len - 1] == 'R') {
+                          add_path(full);
+                      }
+                  }
+              }
+              closedir(d);
+          }
+
+          static void scan_buf(const unsigned char *buf, size_t len, FILE *tfp, char *last_match, size_t *last_len) {
+              const unsigned char *p = buf;
+              const unsigned char *end = buf + len;
+              while (p + 3 <= end) {
+                  const unsigned char *hit = (const unsigned char *)memmem(p, (size_t)(end - p), ".o:", 3);
+                  if (!hit) break;
+                  if (hit + 3 == end || hit[3] == ' ' || hit[3] == '\t' || hit[3] == '\n' || hit[3] == '\r' || hit[3] == '\\') {
+                      const unsigned char *s = hit;
+                      size_t back = 0;
+                      while (s > buf && back < 512 && is_path_char(s[-1])) {
+                          s--;
+                          back++;
+                      }
+                      /* Binary length header right before embedded .d file can end in an ASCII path char (e.g. 0x39='9').
+                         Search inside [s, hit] for "out/" with <=8 prefix bytes (uint64 length) or preceding '/'. */
+                      const unsigned char *q = (const unsigned char *)memmem(s, (size_t)(hit - s), "out/", 4);
+                      if (q != NULL && ((size_t)(q - s) <= 8 || (q > s && q[-1] == '/'))) {
+                          size_t mlen = (size_t)((hit + 2) - q);
+                          if (mlen >= 7 && mlen < 512) {
+                              if (*last_len != mlen || memcmp(last_match, q, mlen) != 0) {
+                                  memcpy(last_match, q, mlen);
+                                  last_match[mlen] = '\0';
+                                  *last_len = mlen;
+                                  fwrite(q, 1, mlen, tfp);
+                                  fputc('\n', tfp);
+                              }
+                          }
+                      }
+                  }
+                  p = hit + 3;
+              }
+          }
+
+          static void *worker(void *arg) {
+              int tid = *(int *)arg;
+              char outpath[256];
+              snprintf(outpath, sizeof(outpath), "/tmp/ccache_scan_t%d.txt", tid);
+              FILE *tfp = fopen(outpath, "w");
+              if (!tfp) return NULL;
+              setvbuf(tfp, NULL, _IOFBF, 1 << 16);
+
+              const size_t IN_SZ = 65536;
+              const size_t OUT_SZ = 65536;
+              const size_t OVERLAP = 1024;
+              unsigned char *inbuf = (unsigned char *)malloc(IN_SZ);
+              unsigned char *outbuf = (unsigned char *)malloc(OUT_SZ + OVERLAP);
+              ZSTD_DCtx *dctx = ZSTD_createDCtx();
+              if (!inbuf || !outbuf || !dctx) {
+                  fclose(tfp);
+                  free(inbuf);
+                  free(outbuf);
+                  if (dctx) ZSTD_freeDCtx(dctx);
+                  return NULL;
+              }
+
+              static const unsigned char zmagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
+              char last_match[520];
+
+              for (;;) {
+                  size_t idx = __sync_fetch_and_add(&g_next, 1);
+                  if (idx >= g_count) break;
+                  int fd = open(g_paths[idx], O_RDONLY | O_NOATIME);
+                  if (fd < 0 && errno == EPERM) fd = open(g_paths[idx], O_RDONLY);
+                  if (fd < 0) continue;
+
+                  size_t last_len = 0;
+                  ssize_t n = read(fd, inbuf, IN_SZ);
+                  if (n <= 8) {
+                      close(fd);
+                      continue;
+                  }
+
+                  size_t search_lim = (size_t)n < 4096 ? (size_t)n : 4096;
+                  const unsigned char *m = (const unsigned char *)memmem(inbuf + 4, search_lim - 4, zmagic, 4);
+                  size_t carry = 0;
+
+                  if (m != NULL) {
+                      ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+                      size_t off = (size_t)(m - inbuf);
+                      int done = 0;
+                      int any_out = 0;
+                      while (!done) {
+                          ZSTD_inBuffer in = {inbuf + off, (size_t)n - off, 0};
+                          while (in.pos < in.size) {
+                              size_t prev_in = in.pos;
+                              ZSTD_outBuffer out = {outbuf, OUT_SZ + OVERLAP, carry};
+                              size_t prev_out = out.pos;
+                              size_t ret = ZSTD_decompressStream(dctx, &out, &in);
+                              if (ZSTD_isError(ret)) {
+                                  if (!any_out && off + 4 < search_lim) {
+                                      const unsigned char *m2 = (const unsigned char *)memmem(inbuf + off + 1, search_lim - (off + 1), zmagic, 4);
+                                      if (m2 != NULL) {
+                                          ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+                                          off = (size_t)(m2 - inbuf);
+                                          in.src = inbuf + off;
+                                          in.size = (size_t)n - off;
+                                          in.pos = 0;
+                                          continue;
+                                      }
+                                  }
+                                  done = 1;
+                                  break;
+                              }
+                              if (out.pos > carry) {
+                                  any_out = 1;
+                                  scan_buf(outbuf, out.pos, tfp, last_match, &last_len);
+                                  size_t keep = out.pos > OVERLAP ? OVERLAP : out.pos;
+                                  memmove(outbuf, outbuf + out.pos - keep, keep);
+                                  carry = keep;
+                              }
+                              if (ret == 0 || (in.pos == prev_in && out.pos == prev_out)) {
+                                  done = 1;
+                                  break;
+                              }
+                          }
+                          if (done) break;
+                          off = 0;
+                          n = read(fd, inbuf, IN_SZ);
+                          if (n <= 0) break;
+                      }
+                  } else {
+                      while (n > 0) {
+                          memcpy(outbuf + carry, inbuf, (size_t)n);
+                          size_t total = carry + (size_t)n;
+                          scan_buf(outbuf, total, tfp, last_match, &last_len);
+                          size_t keep = total > OVERLAP ? OVERLAP : total;
+                          memmove(outbuf, outbuf + total - keep, keep);
+                          carry = keep;
+                          n = read(fd, inbuf, IN_SZ);
+                      }
+                  }
+                  close(fd);
+              }
+
+              fclose(tfp);
+              ZSTD_freeDCtx(dctx);
+              free(inbuf);
+              free(outbuf);
+              return NULL;
+          }
+
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              int nthreads = (argc >= 3) ? atoi(argv[2]) : 4;
+              if (nthreads < 1) nthreads = 1;
+              if (nthreads > 16) nthreads = 16;
+
+              collect_files(argv[1]);
+              fprintf(stderr, ">>> [SCANNER] Discovered %zu *R files across %s (%d threads)\n", g_count, argv[1], nthreads);
+              if (g_count == 0) return 0;
+
+              pthread_t tids[16];
+              int ids[16];
+              for (int i = 0; i < nthreads; i++) {
+                  ids[i] = i;
+                  pthread_create(&tids[i], NULL, worker, &ids[i]);
+              }
+              for (int i = 0; i < nthreads; i++) {
+                  pthread_join(tids[i], NULL);
+              }
+              return 0;
+          }
+          CEOF
+          sudo gcc -O3 -Wall -pthread /tmp/ccache_obj_scanner.c -lzstd -o /usr/local/bin/ccache_obj_scanner
+          rm -f /tmp/ccache_obj_scanner.c
+
+          # Minute-2 Self-Test Suite (1: CCache flags + *R zstd:15 scanner on both 57-byte & multi-line Soong depfiles, 2: Btrfs relatime pruning)
+          SELF_ROOT="/tmp/ci_selftest"
+          rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt
+          mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/out/selftest" "$SELF_ROOT/out/soong/.intermediates/selftest/obj"
+          ccache -d "$SELF_ROOT/.ccache" -M 50G
+          ccache -d "$SELF_ROOT/.ccache" -c
+          ccache -d "$SELF_ROOT/.ccache" -o read_only=false
+          ccache -d "$SELF_ROOT/.ccache" -o disable=false
+          ccache -d "$SELF_ROOT/.ccache" -o stats=true
+          ccache -d "$SELF_ROOT/.ccache" -o compression=true
+          ccache -d "$SELF_ROOT/.ccache" -o compression_level=15
+          ccache -d "$SELF_ROOT/.ccache" -o direct_mode=true
+          ccache -d "$SELF_ROOT/.ccache" -o inode_cache=true
+          ccache -d "$SELF_ROOT/.ccache" -o sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale
+          ccache -d "$SELF_ROOT/.ccache" -z
+          printf 'int probe(void) { return 42; }\n' > "$SELF_ROOT/probe.c"
+          printf '#define PROBE_VAL 7\n' > "$SELF_ROOT/probe.h"
+          printf '#include "probe.h"\nint probe2(void) { return PROBE_VAL; }\n' > "$SELF_ROOT/probe2.c"
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -MD -MF out/soong/.intermediates/selftest/obj/probe2.o.d -c probe2.c -o out/soong/.intermediates/selftest/obj/probe2.o)
+          /usr/local/bin/ccache_obj_scanner "$SELF_ROOT/.ccache" 2
+          if ! grep -qx 'out/selftest/probe.o' /tmp/ccache_scan_t*.txt 2>/dev/null \
+            || ! grep -qx 'out/soong/.intermediates/selftest/obj/probe2.o' /tmp/ccache_scan_t*.txt 2>/dev/null; then
+            echo ">>> ERROR: *R scanner self-test failed! Scanner output:"
+            cat /tmp/ccache_scan_t*.txt 2>/dev/null || true
+            echo ">>> Depfiles generated by gcc:"
+            cat "$SELF_ROOT/out/selftest/probe.o.d" "$SELF_ROOT/out/soong/.intermediates/selftest/obj/probe2.o.d" 2>/dev/null || true
+            exit 1
+          fi
+          rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt
+          echo ">>> [SELF-TEST 1/2] CCache flags + zstd:15 *R scanner (2/2 targets) PASSED!"
+
+          RT_DIR="$HOME/evox/.relatime_selftest"
+          rm -rf "$RT_DIR" /tmp/rt_src /tmp/rt_test.tar /tmp/rt_marker
+          mkdir -p /tmp/rt_src "$RT_DIR"
+          printf 'relatime_probe\n' > /tmp/rt_src/dummyR
+          touch -d '1 hour ago' /tmp/rt_src/dummyR
+          tar -cf /tmp/rt_test.tar -C /tmp/rt_src dummyR
+          tar -xf /tmp/rt_test.tar -C "$RT_DIR"
+          sleep 2
+          touch /tmp/rt_marker
+          sleep 2
+          cat "$RT_DIR/dummyR" >/dev/null
+          if [ "$(find "$RT_DIR" -type f -name 'dummyR' -anewer /tmp/rt_marker | wc -l)" -eq 1 ]; then
+            echo ">>> [SELF-TEST 2/2] Btrfs relatime atime-on-hit PASSED (wave pruning verified)!"
+          else
+            echo ">>> [SELF-TEST 2/2] WARNING: relatime did not advance atime on read; full shedding fallback remains armed."
+          fi
+          rm -rf "$RT_DIR" /tmp/rt_src /tmp/rt_test.tar /tmp/rt_marker
 
           mkdir -p ~/bin ~/evox/.ccache
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
@@ -281,21 +604,20 @@ jobs:
           REPO_SLUG: ${{ github.repository }}
           INITIAL_SEED_REPO: sambhav-2358/evox-lemonades-builder
           RUN_NUM: ${{ github.run_number }}
-          CCACHE_SIZE_GB: ${{ inputs.ccache_size_gb || '33' }}
+          CCACHE_SIZE_GB: ${{ inputs.ccache_size_gb || '50' }}
           REUSE_PREV_GRAPH: ${{ inputs.reuse_prev_soong_graph != false && 'true' || 'false' }}
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -eo pipefail
 
-          # Check if this repo already has its own self-generated cache (ccache-store-self-*).
-          # If YES: use ONLY local cache forever (never queries INITIAL_SEED_REPO again).
-          # If NO: perform one-time initial seed pull from INITIAL_SEED_REPO.
-          rm -rf /tmp/cache_from_repo /tmp/run_has_prev_pass /tmp/soong_graph_dl /tmp/graph_from_same_run
+          # If this repo already has ccache-store-self-*, stay 100% standalone.
+          # Otherwise pull the fresh union seed once from INITIAL_SEED_REPO (sambhav-2358).
+          rm -rf /tmp/cache_from_self /tmp/cache_present /tmp/run_has_prev_pass /tmp/soong_graph_dl /tmp/graph_from_same_run
           (
             set -eo pipefail
             RELS_JSON=$(gh api "repos/${REPO_SLUG}/releases?per_page=100")
             SELF_TAG=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; rels=[(r.get("published_at") or r.get("created_at") or "", r["tag_name"]) for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store-self-") and not r.get("draft") and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))]; rels.sort(reverse=True); print(rels[0][1] if rels else "")')
-            SAME_RUN_PREV=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; pfx=(f"ccache-store-self-{sys.argv[1]}-", f"ccache-store-{sys.argv[1]}-"); print("1" if any(r.get("tag_name","").startswith(pfx) and not r.get("draft") for r in json.load(sys.stdin)) else "")' "$RUN_NUM")
+            SAME_RUN_PREV=$(printf '%s' "$RELS_JSON" | python3 -c 'import json,sys; rn=sys.argv[1]; pfx=(f"ccache-store-self-{rn}-", f"ccache-store-{rn}-"); print("1" if any((r.get("tag_name","").startswith(pfx) or r.get("tag_name")==f"sniper-done-{rn}") and not r.get("draft") for r in json.load(sys.stdin)) else "")' "$RUN_NUM")
             if [ "$SAME_RUN_PREV" = "1" ]; then
               touch /tmp/run_has_prev_pass
             fi
@@ -317,9 +639,10 @@ jobs:
                 echo ">>> [BG-CACHE] ERROR: Failed to download local cache $SELF_TAG after 3 attempts."
                 exit 1
               fi
-              touch /tmp/cache_from_repo
+              touch /tmp/cache_from_self
+              touch /tmp/cache_present
             else
-              echo ">>> [BG-CACHE] First run without ccache-store-self-*. Doing ONE-TIME seed pull from ${INITIAL_SEED_REPO}..."
+              echo ">>> [BG-CACHE] No local ccache-store-self-* found. Doing ONE-TIME seed pull from ${INITIAL_SEED_REPO}..."
               SEED_JSON=$(curl -fsSL --retry 2 --retry-delay 5 \
                 -H "Authorization: Bearer $GH_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
@@ -339,7 +662,7 @@ jobs:
 
               # Zero-rate-limit fallback: parse public GitHub Releases HTML directly if API was rate-limited
               if [ -z "$SEED_TAG" ]; then
-                echo ">>> [BG-CACHE] API lookup returned no tag (possible rate limit); falling back to public Releases HTML..."
+                echo ">>> [BG-CACHE] API lookup returned no tag; falling back to public Releases HTML..."
                 SEED_TAG=$(curl -fsSL --retry 3 --retry-delay 10 "https://github.com/${INITIAL_SEED_REPO}/releases" \
                   | grep -oE "/${INITIAL_SEED_REPO}/releases/tag/ccache-store[^\"'<> ]+" \
                   | head -n 1 | awk -F/ '{print $NF}' || true)
@@ -384,7 +707,8 @@ jobs:
                 echo ">>> [BG-CACHE] ERROR: Failed to download one-time seed $SEED_TAG after 3 attempts."
                 exit 1
               fi
-              echo ">>> [BG-CACHE] One-time seed downloaded! Will save locally as ccache-store-self-* after this pass."
+              touch /tmp/cache_present
+              echo ">>> [BG-CACHE] One-time seed downloaded! Will save locally as ccache-store-self-* after Stage 1."
             fi
 
             # Prefer same-run soong-graph-${RUN_NUM}; optionally fall back to latest previous-run soong-graph-* in THIS repo
@@ -410,7 +734,6 @@ jobs:
                   echo ">>> [BG-GRAPH] Downloaded Ninja graph ($GRAPH_TAG) — this pass can skip soong_build!"
                   if [ "$GRAPH_TAG" = "soong-graph-${RUN_NUM}" ]; then
                     touch /tmp/graph_from_same_run
-                    touch /tmp/run_has_prev_pass
                   fi
                 else
                   rm -rf /tmp/soong_graph_dl
@@ -424,12 +747,10 @@ jobs:
           CCACHE_DL_PID=$!
 
           cd ~/evox
-          # Exclude macOS (darwin) & mips prebuilts to cut sync time, disk usage, and soong_build parsing
           eatmydata repo init -u https://github.com/Evolution-X/manifest -b cnb -g default,-darwin,-mips --git-lfs --depth=1
           mkdir -p .repo/local_manifests
           cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
 
-          # Space-safe 2-batch sync with eatmydata at proven -j8 speed (with 15s cooldown before -j4 retry on AOSP RESOURCE_EXHAUSTED)
           repo manifest -o /tmp/resolved.xml
           python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
           eatmydata xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
@@ -437,7 +758,6 @@ jobs:
           eatmydata xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
           find .repo -name "*.pack" -delete
 
-          # Wait for background downloads, verify success, then stream-delete each part while extracting (prevents 2x disk spike)
           set +e
           wait $CCACHE_DL_PID
           DL_RC=$?
@@ -482,32 +802,38 @@ jobs:
           else
             echo "run_has_prev_pass=false" >> "$GITHUB_OUTPUT"
           fi
-          if [ -f /tmp/cache_from_repo ]; then
-            echo "cache_restored=true" >> "$GITHUB_OUTPUT"
+          if [ -f /tmp/cache_present ]; then
+            echo "cache_present=true" >> "$GITHUB_OUTPUT"
           else
-            echo "cache_restored=false" >> "$GITHUB_OUTPUT"
+            echo "cache_present=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f /tmp/cache_from_self ]; then
+            echo "cache_from_self=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cache_from_self=false" >> "$GITHUB_OUTPUT"
           fi
           ccache -d ~/evox/.ccache -M "${CCACHE_SIZE_GB}G" || true
           ccache -d ~/evox/.ccache -s || true
           df -h / ~/evox
 
-      - name: Configure Target & Compile (Graph Cache + D8 + LTO-O0 + Verify Dexpreopt + Dynamic Shedding)
+      - name: Configure Target & Compile (Uncached Sniper / Strict S-Tier Final ROM + Relatime Pruning)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PASS1_MODE: ${{ inputs.pass1_mode || 'sniper' }}
-          SNIPER_ORDER: ${{ inputs.sniper_order || 'middle_first' }}
-          CCACHE_SIZE_GB: ${{ inputs.ccache_size_gb || '33' }}
+          SNIPER_ORDER: ${{ inputs.sniper_order || 'uncached_only' }}
+          CCACHE_SIZE_GB: ${{ inputs.ccache_size_gb || '50' }}
           CCACHE_MODE: ${{ inputs.ccache_mode || 'auto' }}
           OUTPUT_MODE: ${{ inputs.output_mode || 'fastboot' }}
           USE_D8: ${{ inputs.use_d8 != false && 'true' || 'false' }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
           GRAPH_RESTORED: ${{ steps.sync.outputs.graph_restored }}
-          CACHE_RESTORED: ${{ steps.sync.outputs.cache_restored }}
+          CACHE_PRESENT: ${{ steps.sync.outputs.cache_present }}
           RUN_HAS_PREV_PASS: ${{ steps.sync.outputs.run_has_prev_pass }}
+          CHECK_STAGE1_DONE: ${{ steps.check.outputs.stage1_done }}
           MATRIX_PASS: ${{ matrix.pass }}
-          MAX_PASS: 50
+          MAX_PASS: 100
           REPO_SLUG: ${{ github.repository }}
           RUN_NUM: ${{ github.run_number }}
           PYTHONDONTWRITEBYTECODE: "1"
@@ -542,7 +868,7 @@ jobs:
           }
           apply_device_flags
 
-          # Strip user-selected non-essential apps BEFORE readonly-product-vars (uses PRODUCT_PACKAGES only; avoids obsolete PRODUCTS.*.PRODUCT_PACKAGES)
+          # Strip non-essential apps BEFORE readonly-product-vars
           python3 - <<'PY'
           import pathlib, re
 
@@ -585,7 +911,7 @@ jobs:
                       print(">>> Skipped app strip filter (readonly lock marker not found; skipping safely)")
           PY
 
-          # Trim 100+ locales to English (en_US en_IN) safely without touching density tags
+          # Trim locales to English (en_US en_IN) safely without touching density tags
           python3 - <<'PY'
           import pathlib, re
 
@@ -624,7 +950,7 @@ jobs:
           # Strip non-existent face-service.oneplus
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80), kati.go (runKatiBuild/runKatiPackage), and runSoong (or BuildSoong bit in build.go fallback)
+          # Patch soong.go (GOMEMLIMIT=30GiB/GOGC=80), kati.go, and runSoong/BuildSoong for SKIP_SOONG_GRAPH
           SOONG_SKIP_PATCHED=$(python3 - <<'PY'
           import glob, pathlib, re, subprocess, sys
 
@@ -642,7 +968,6 @@ jobs:
           kati_go = pathlib.Path("build/soong/ui/build/kati.go")
           build_go = pathlib.Path("build/soong/ui/build/build.go")
 
-          # 1) Apply GOMEMLIMIT=30GiB / GOGC=80 to soong.go first
           mem_patched = False
           if soong_go.exists():
               orig_s = soong_go.read_text(errors="ignore")
@@ -667,7 +992,6 @@ jobs:
                           mem_patched = False
           sys.stderr.write(f">>> Soong GOMEMLIMIT=30GiB / GOGC=80 patch applied: {mem_patched}\n")
 
-          # 2) Verify Go helper methods exist before patching SKIP_SOONG_GRAPH
           if not (soong_go.exists() and kati_go.exists() and build_go.exists()):
               print("false")
               raise SystemExit(0)
@@ -709,7 +1033,6 @@ jobs:
           new_b, nb = base_b, 0
 
           if ns == 0:
-              # Tier 2 fallback: clear BuildSoong bit cleanly at top of func Build(ctx Context, config Config, what int)
               m = re.search(r'(?m)^func\s+Build\s*\(([^\)]*)\)\s*\{', base_b)
               if m and "BuildSoong" in base_b:
                   params = m.group(1)
@@ -749,7 +1072,7 @@ jobs:
           )
           echo ">>> Soong graph-skip ready: $SOONG_SKIP_PATCHED"
 
-          # Patch cc/lto.go: force linker-only -Wl,--lto-O0 (identical to AOSP eng builds; 100% ccache-safe, gofmt-verified)
+          # Patch cc/lto.go: linker-only -Wl,--lto-O0 (100% ccache-safe)
           python3 - <<'PY'
           import pathlib, re, subprocess
 
@@ -775,14 +1098,12 @@ jobs:
 
           export GOMEMLIMIT=30GiB
           export GOGC=80
-
-          # Proven safe AOSP flags (never set WITHOUT_CHECK_API=true on A15+ text-stub trees)
           export DONT_DEXPREOPT_PREBUILTS=true
           export WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY=true
           export SKIP_ABI_CHECKS=true
           export RUN_ERROR_PRONE=false
 
-          # Strictly verify exact SOONG_PARTIAL_COMPILE tokens across config.go & partial_compile*.go
+          # Verify exact SOONG_PARTIAL_COMPILE tokens
           eval "$(python3 - <<'PY'
           import glob, os, pathlib, re
 
@@ -830,11 +1151,9 @@ jobs:
 
           source build/envsetup.sh
           breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
-          # Re-verify device flags in case breakfast/roomservice re-synced device/oneplus/lemonades
           apply_device_flags
 
-          # Override any CCACHE_DIR/CCACHE_MAXSIZE/direct_mode/sloppiness changes made by Evolution X envsetup/breakfast
-          # Keep CCACHE_READONLY & CCACHE_DISABLE unset in env so ccache.conf controls them cleanly (required for live shedding)
+          # Override any ccache env changes made by envsetup/breakfast
           export BUILD_HOSTNAME=gh-builder
           export BUILD_USERNAME=android-build
           export USE_CCACHE=1
@@ -849,14 +1168,13 @@ jobs:
           sync
           sudo fstrim -v ~/evox || true
 
-          # Enable SKIP_SOONG_GRAPH=1 if a valid Ninja graph was restored (same-run or prev-run) AND graph-skip patched cleanly
           SKIP_SOONG_GRAPH="0"
           if [ "$GRAPH_RESTORED" = "true" ] && [ "$SOONG_SKIP_PATCHED" = "true" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
             SKIP_SOONG_GRAPH="1"
             echo ">>> [GRAPH CACHE HIT] Skipping soong_build & Kati — jumping straight into Ninja!"
           fi
 
-          # Up to 24GB swapfile safety net for soong_build (auto-capped to free disk; removed once Ninja is active)
+          # Up to 24GB swapfile safety net for soong_build (removed once Ninja is active)
           ROOT_FREE_GB=$(df -PG / | awk 'NR==2{print $4}')
           SWAP2_GB=24
           if [ "${ROOT_FREE_GB:-0}" -lt 28 ]; then
@@ -872,7 +1190,6 @@ jobs:
             echo ">>> Skipping /swapfile2 (Phys Disk Free=${ROOT_FREE_GB}G; relying on 36GB zstd ZRAM)"
           fi
 
-          # Select final make target: fastboot ('droid', skips 15-25m OTA payload compression) vs ota_zip ('evolution')
           if [ "$OUTPUT_MODE" = "fastboot" ]; then
             BUILD_TARGET="droid"
           else
@@ -882,24 +1199,29 @@ jobs:
           CCACHE_BEFORE=$(du -sm ~/evox/.ccache 2>/dev/null | awk '{print $1}')
           CCACHE_BEFORE="${CCACHE_BEFORE:-0}"
 
-          # Trigger Sniper on the FIRST executing pass of this run (even if reusing prev-run soong-graph!)
-          if [ "$PASS1_MODE" = "sniper" ] && [ "$RUN_HAS_PREV_PASS" != "true" ] && [ "$MATRIX_PASS" -lt "$MAX_PASS" ]; then
+          STAGE1_DONE_FLAG="false"
+          if [ "$RUN_HAS_PREV_PASS" = "true" ] || [ "$CHECK_STAGE1_DONE" = "true" ]; then
+            STAGE1_DONE_FLAG="true"
+          fi
+
+          # Trigger Sniper ONLY on Stage 1 (first real executing pass of this run when pass1_mode=sniper)
+          if [ "$PASS1_MODE" = "sniper" ] && [ "$STAGE1_DONE_FLAG" != "true" ] && [ "$MATRIX_PASS" -lt "$MAX_PASS" ]; then
             USE_SNIPER="1"
           else
             USE_SNIPER="0"
           fi
 
-          # Auto-arm read_only + dynamic shedding on Normal pass once cache is >=95% full OR after a Pass 1 in this run
+          # Auto-arm read_only + relatime wave pruning on any Final ROM pass with a warm (>=35GB) or Stage-1-completed cache
           CCACHE_CAP_MB=$(( CCACHE_SIZE_GB * 1024 ))
-          CCACHE_RO_THRESHOLD_MB=$(( CCACHE_CAP_MB * 95 / 100 ))
+          CCACHE_RO_THRESHOLD_MB=$(( CCACHE_CAP_MB * 90 / 100 ))
           CCACHE_RO_MODE=0
           if [ "$CCACHE_MODE" = "read_only" ] && [ "$USE_SNIPER" != "1" ]; then
             CCACHE_RO_MODE=1
-          elif [ "$CCACHE_MODE" = "auto" ] && [ "$USE_SNIPER" != "1" ] && [ "$CACHE_RESTORED" = "true" ] && { [ "$CCACHE_BEFORE" -ge "$CCACHE_RO_THRESHOLD_MB" ] || [ "$RUN_HAS_PREV_PASS" = "true" ]; }; then
+          elif [ "$CCACHE_MODE" = "auto" ] && [ "$USE_SNIPER" != "1" ] && [ "$CACHE_PRESENT" = "true" ] && { [ "$CCACHE_BEFORE" -ge 35000 ] || [ "$CCACHE_BEFORE" -ge "$CCACHE_RO_THRESHOLD_MB" ] || [ "$STAGE1_DONE_FLAG" = "true" ]; }; then
             CCACHE_RO_MODE=1
           fi
 
-          # Configure CCache cleanly after breakfast (zstd level 7 packs ~15-18% more objects inside same GB cap; fully compatible with old level 3 files)
+          # Configure CCache cleanly after breakfast (keeps existing zstd:15 union intact; new Sniper misses write at zstd:7)
           ccache -M "${CCACHE_SIZE_GB}G"
           ccache -o disable=false || true
           ccache -o direct_mode=true || true
@@ -910,23 +1232,24 @@ jobs:
           if [ "$CCACHE_RO_MODE" -eq 1 ]; then
             ccache -o read_only=true || true
             ccache -o stats=false || true
-            echo ">>> [CCACHE MODE] READ-ONLY + STATS=OFF (${CCACHE_BEFORE}MB/${CCACHE_CAP_MB}MB cap; dynamic shedding armed, upload skipped)"
+            echo ">>> [CCACHE MODE] READ-ONLY + STATS=OFF (${CCACHE_BEFORE}MB/${CCACHE_CAP_MB}MB cap; relatime wave pruning at <12GB armed, upload skipped)"
           else
             ccache -o read_only=false || true
             ccache -o stats=true || true
             ccache -z || true
-            echo ">>> [CCACHE MODE] WRITE (${CCACHE_BEFORE}MB / ${CCACHE_CAP_MB}MB cap, zstd level 7)"
+            echo ">>> [CCACHE MODE] WRITE (${CCACHE_BEFORE}MB / ${CCACHE_CAP_MB}MB cap, new entries at zstd level 7)"
           fi
           echo ">>> Active CCache config:"
           ccache -p 2>/dev/null | grep -E 'cache_dir|max_size|direct_mode|sloppiness|read_only|compression_level|disable|stats' || true
           export JAVA_TOOL_OPTIONS="-Xmx4g"
 
+          # Extended compile budget on Final ROM pass (read_only skips 20-25m cache upload -> +15-17m extra compile time!)
           if [ "$USE_SNIPER" = "1" ]; then
-            POST_RESERVE_MINS=24
+            POST_RESERVE_MINS=30
           elif [ "$CCACHE_RO_MODE" -eq 1 ]; then
-            POST_RESERVE_MINS=12
+            POST_RESERVE_MINS=9
           else
-            POST_RESERVE_MINS=22
+            POST_RESERVE_MINS=28
           fi
 
           NOW_TS=$(date +%s)
@@ -940,9 +1263,13 @@ jobs:
 
           echo "ccache_before=${CCACHE_BEFORE}" >> "$GITHUB_OUTPUT"
           echo "ccache_ro_start=$([ "$CCACHE_RO_MODE" -eq 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "use_sniper=$([ "$USE_SNIPER" = "1" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
           echo "build_target=${BUILD_TARGET}" >> "$GITHUB_OUTPUT"
-          rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/disk_guard_cutoff /tmp/ccache_shedded /tmp/evo_objs.txt /tmp/evo_objs_raw.txt /tmp/evo_chunk_* /tmp/ninja_inputs.err
+          rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/disk_guard_cutoff \
+            /tmp/ccache_shedded /tmp/ccache_shedded_partial /tmp/evo_objs.txt /tmp/evo_objs_raw.txt \
+            /tmp/evo_chunk_* /tmp/ninja_inputs.err /tmp/already_cached_objs.txt /tmp/ccache_scan_t*.txt \
+            /tmp/prune_wave.list /tmp/prune_cutoff_marker
           touch /tmp/compile_start_marker
           START_TS=$(date +%s)
 
@@ -989,7 +1316,7 @@ jobs:
               return 0
             fi
             set +e
-            echo ">>> [GRAPH CACHE] Packing out/ Ninja graph into 1800M parts for instant Pass 2+ startup..."
+            echo ">>> [GRAPH CACHE] Packing out/ Ninja graph into 1800M parts for instant Stage 2 startup..."
             rm -rf /tmp/soong_graph_out
             mkdir -p /tmp/soong_graph_out
             if tar --use-compress-program="zstd -T0 -3" --exclude='out/.lock' --exclude='out/.ninja_fifo' --exclude='out/soong/.temp' -cf - out/ | split -b 1800M - /tmp/soong_graph_out/soong-graph.tar.zst.; then
@@ -1002,7 +1329,7 @@ jobs:
                 if gh release create "$GRAPH_TAG" /tmp/soong_graph_out/soong-graph.tar.zst.* \
                   -R "$REPO_SLUG" \
                   --title "Temp Soong/Ninja Graph (Build #${RUN_NUM})" \
-                  --notes "Temporary Ninja graph to skip soong_build on Pass 2+. Auto-deleted after ROM upload."; then
+                  --notes "Temporary Ninja graph to skip soong_build on Stage 2. Auto-deleted after ROM upload."; then
                   GRAPH_OK=1
                   break
                 fi
@@ -1039,10 +1366,10 @@ jobs:
             COMBINED_NINJA=$(ls -t out/combined-*.ninja 2>/dev/null | head -n 1 || true)
             NINJA_BIN="prebuilts/build-tools/linux-x86/bin/ninja"
             NINJA_FLAGS=""
-            OBJ_COUNT=0
+            RAW_OBJ_COUNT=0
 
             extract_sniper_objs() {
-              OBJ_COUNT=0
+              RAW_OBJ_COUNT=0
               if [ -n "$COMBINED_NINJA" ] && [ -x "$NINJA_BIN" ]; then
                 echo ">>> [SNIPER MODE] Step 2/4: Extracting C/C++ .o targets for '$BUILD_TARGET' (order=${SNIPER_ORDER})..."
                 set +e
@@ -1050,24 +1377,24 @@ jobs:
                   | sed -E "s/^['\"]//; s/['\"]$//" \
                   | grep -E '^out/[^[:space:]]+\.o$' \
                   | awk '!seen[$0]++' > /tmp/evo_objs_raw.txt
-                OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
-                if [ "$OBJ_COUNT" -ge 1000 ]; then
+                RAW_OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
+                if [ "$RAW_OBJ_COUNT" -ge 1000 ]; then
                   NINJA_FLAGS="-o usesphonyoutputs=yes"
                 else
                   "$NINJA_BIN" -f "$COMBINED_NINJA" -t inputs -i "$BUILD_TARGET" 2>>/tmp/ninja_inputs.err \
                     | sed -E "s/^['\"]//; s/['\"]$//" \
                     | grep -E '^out/[^[:space:]]+\.o$' \
                     | awk '!seen[$0]++' > /tmp/evo_objs_raw.txt
-                  OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
+                  RAW_OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
                 fi
 
-                if [ "$OBJ_COUNT" -lt 1000 ]; then
-                  echo ">>> [SNIPER MODE] -t inputs yielded $OBJ_COUNT targets; running bulletproof ninja -n -v extractor..."
+                if [ "$RAW_OBJ_COUNT" -lt 1000 ]; then
+                  echo ">>> [SNIPER MODE] -t inputs yielded $RAW_OBJ_COUNT targets; running bulletproof ninja -n -v extractor..."
                   for FLAG_TRY in "-o usesphonyoutputs=yes" ""; do
                     "$NINJA_BIN" $FLAG_TRY -f "$COMBINED_NINJA" -n -v "$BUILD_TARGET" 2>>/tmp/ninja_inputs.err \
                       | python3 -c 'import re, sys; seen = set(); pat = re.compile(r"(?:^|\s)-o\s+[\x27\"]?(out/[^\s\x27\"]+\.o)[\x27\"]?(?:\s|$)"); [print(m.group(1)) for line in sys.stdin if "clang" in line and ".o" in line for m in [pat.search(line)] if m and m.group(1) not in seen and not seen.add(m.group(1))]' > /tmp/evo_objs_raw.txt
-                    OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
-                    if [ "$OBJ_COUNT" -ge 1000 ]; then
+                    RAW_OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
+                    if [ "$RAW_OBJ_COUNT" -ge 1000 ]; then
                       NINJA_FLAGS="$FLAG_TRY"
                       break
                     fi
@@ -1078,9 +1405,8 @@ jobs:
             }
 
             extract_sniper_objs
-            # If a restored prev-run graph failed to yield targets, cleanly regenerate via 'm nothing'
-            if [ "$OBJ_COUNT" -lt 1000 ] && [ "$SKIP_SOONG_GRAPH" = "1" ]; then
-              echo ">>> [SNIPER MODE] Restored graph yielded $OBJ_COUNT targets; regenerating fresh graph via 'm nothing'..."
+            if [ "$RAW_OBJ_COUNT" -lt 1000 ] && [ "$SKIP_SOONG_GRAPH" = "1" ]; then
+              echo ">>> [SNIPER MODE] Restored graph yielded $RAW_OBJ_COUNT targets; regenerating fresh graph via 'm nothing'..."
               rm -f /tmp/soong_done
               ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing
               touch /tmp/soong_done
@@ -1089,31 +1415,94 @@ jobs:
               extract_sniper_objs
             fi
 
-            if [ "$OBJ_COUNT" -ge 1000 ]; then
-              SNIPER_ORDER="$SNIPER_ORDER" python3 -c 'import os; objs=[l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]; order=os.environ.get("SNIPER_ORDER","middle_first"); rev=list(reversed(objs)); n=len(rev); a,b=int(n*0.50),int(n*0.85); out=objs if order=="forward" else (rev if order=="reverse" else rev[a:b]+rev[b:]+rev[:a]); open("/tmp/evo_objs.txt","w").write("\n".join(out)+("\n" if out else ""))'
+            if [ "$RAW_OBJ_COUNT" -ge 1000 ]; then
+              if [ "$SNIPER_ORDER" = "uncached_only" ] && [ "$CACHE_PRESENT" = "true" ] && [ -x /usr/local/bin/ccache_obj_scanner ]; then
+                echo ">>> [UNCACHED SCANNER] Scanning .ccache *R depfiles across ${JOBS} threads..."
+                SCAN_START=$(date +%s)
+                rm -f /tmp/ccache_scan_t*.txt /tmp/already_cached_objs.txt
+                /usr/local/bin/ccache_obj_scanner "$HOME/evox/.ccache" "$JOBS" || true
+                if ls /tmp/ccache_scan_t*.txt >/dev/null 2>&1; then
+                  LC_ALL=C sort -u /tmp/ccache_scan_t*.txt > /tmp/already_cached_objs.txt || true
+                  rm -f /tmp/ccache_scan_t*.txt
+                fi
+                SCAN_SECS=$(( $(date +%s) - SCAN_START ))
+                SCANNED_CNT=$(wc -l < /tmp/already_cached_objs.txt 2>/dev/null || echo 0)
+                echo ">>> [UNCACHED SCANNER] Extracted ${SCANNED_CNT} unique cached .o paths in ${SCAN_SECS}s!"
+              fi
+
+              SNIPER_ORDER="$SNIPER_ORDER" python3 - <<'PY'
+          import os, pathlib
+
+          raw = [l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]
+          order = os.environ.get("SNIPER_ORDER", "uncached_only")
+          cached_path = pathlib.Path("/tmp/already_cached_objs.txt")
+          cached = set()
+          if order == "uncached_only" and cached_path.exists():
+              with cached_path.open(errors="ignore") as f:
+                  cached = {l.strip() for l in f if l.strip()}
+
+          if order == "uncached_only" and len(cached) >= 10000:
+              uncached = [o for o in raw if o not in cached]
+              hits = len(raw) - len(uncached)
+              hit_pct = (hits * 100.0 / len(raw)) if raw else 0.0
+              heavy_keys = (
+                  "cronet", "tensorflow", "tflite", "/art/", "skia", "webrtc",
+                  "llvm", "clang", "pdfium", "/v8/", "boringssl", "/icu/",
+                  "mesa", "spirv", "vulkan", "swiftshader", "angle", "protobuf",
+                  "libcxx", "chromium", "webview", "harfbuzz", "ffmpeg",
+                  "libvpx", "libaom", "dav1d",
+              )
+              heavy = []
+              rest = []
+              for o in reversed(uncached):
+                  lo = o.lower()
+                  if any(k in lo for k in heavy_keys):
+                      heavy.append(o)
+                  else:
+                      rest.append(o)
+              out = heavy + rest
+              print(f">>> [UNCACHED SNIPER] Graph .o: {len(raw)} | Already Cached: {hits} ({hit_pct:.1f}%) | Uncached Queue: {len(out)} (Heavyweights first: {len(heavy)})")
+          else:
+              if order == "uncached_only":
+                  print(f">>> [UNCACHED SNIPER] Scanner found only {len(cached)} cached paths (<10000); falling back safely to middle_first order.")
+              rev = list(reversed(raw))
+              n = len(rev)
+              a, b = int(n * 0.50), int(n * 0.85)
+              out = raw if order == "forward" else (rev if order == "reverse" else rev[a:b] + rev[b:] + rev[:a])
+
+          with open("/tmp/evo_objs.txt", "w") as f:
+              if out:
+                  f.write("\n".join(out) + "\n")
+          PY
+
               OBJ_COUNT=$(wc -l < /tmp/evo_objs.txt 2>/dev/null || echo 0)
-              echo ">>> [SNIPER MODE] Locked onto $OBJ_COUNT C/C++ object files (order=${SNIPER_ORDER})! Compiling via Ninja..."
               mkdir -p out/soong/.temp
               export TMPDIR="$PWD/out/soong/.temp"
-              split -C 1000K -d -a 3 /tmp/evo_objs.txt /tmp/evo_chunk_
-              CHUNKS=(/tmp/evo_chunk_*)
-              TOTAL_CHUNKS=${#CHUNKS[@]}
-              IDX=0
-              for chunk in "${CHUNKS[@]}"; do
-                IDX=$((IDX + 1))
-                CNT=$(wc -l < "$chunk")
-                echo ">>> [SNIPER MODE] Chunk $IDX/$TOTAL_CHUNKS ($CNT C/C++ objects)..."
-                set +e
-                xargs -d '\n' -r -s 1100000 -a "$chunk" "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS"
-                CHUNK_RC=$?
-                set -e
-                CUR_CACHE=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}')
-                echo ">>> [SNIPER MODE] Chunk $IDX/$TOTAL_CHUNKS done (exit $CHUNK_RC | ccache=$CUR_CACHE)"
-                if [ "$CHUNK_RC" -eq 130 ] || [ "$CHUNK_RC" -eq 137 ] || [ "$CHUNK_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
-                  echo ">>> [SNIPER MODE] Cutoff reached during chunk $IDX. Stopping cleanly..."
-                  exit 143
-                fi
-              done
+
+              if [ "$OBJ_COUNT" -gt 0 ]; then
+                echo ">>> [SNIPER MODE] Locked onto $OBJ_COUNT C/C++ object files (order=${SNIPER_ORDER})! Compiling via Ninja..."
+                split -C 1000K -d -a 3 /tmp/evo_objs.txt /tmp/evo_chunk_
+                CHUNKS=(/tmp/evo_chunk_*)
+                TOTAL_CHUNKS=${#CHUNKS[@]}
+                IDX=0
+                for chunk in "${CHUNKS[@]}"; do
+                  IDX=$((IDX + 1))
+                  CNT=$(wc -l < "$chunk")
+                  echo ">>> [SNIPER MODE] Chunk $IDX/$TOTAL_CHUNKS ($CNT C/C++ objects)..."
+                  set +e
+                  xargs -d '\n' -r -s 1100000 -a "$chunk" "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS"
+                  CHUNK_RC=$?
+                  set -e
+                  CUR_CACHE=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}')
+                  echo ">>> [SNIPER MODE] Chunk $IDX/$TOTAL_CHUNKS done (exit $CHUNK_RC | ccache=$CUR_CACHE)"
+                  if [ "$CHUNK_RC" -eq 130 ] || [ "$CHUNK_RC" -eq 137 ] || [ "$CHUNK_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
+                    echo ">>> [SNIPER MODE] Cutoff reached during chunk $IDX. Stopping cleanly..."
+                    exit 143
+                  fi
+                done
+              else
+                echo ">>> [UNCACHED SNIPER] 0 uncached .o targets left — C/C++ cache is already 100% covered!"
+              fi
 
               echo ">>> [SNIPER MODE] Step 3/4: Pre-warming kernel & bootimage into ccache..."
               set +e
@@ -1126,37 +1515,29 @@ jobs:
               fi
 
               ELAPSED_COMPILE_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
-              REMAINING_COMPILE_MINS=$(( COMPILE_MINS - ELAPSED_COMPILE_MINS ))
-              echo ">>> [SNIPER MODE] C/C++ & bootimage cache complete! Elapsed=${ELAPSED_COMPILE_MINS}m | Remaining=${REMAINING_COMPILE_MINS}m"
-              if [ "$REMAINING_COMPILE_MINS" -lt 135 ]; then
-                echo ">>> [SNIPER MODE] <135m remaining — skipping doomed Step 4 to save cache & launch next pass immediately!"
-                touch /tmp/sniper_early_handoff
-                exit 0
-              fi
-
-              echo ">>> [SNIPER MODE] Step 4/4: >=135m remaining! Going for full '$BUILD_TARGET' finish in this pass..."
-              run_soong_ui_with_skip "$SKIP_AFTER_NOTHING" "" "$BUILD_TARGET"
-              touch /tmp/build_complete
+              echo ">>> [SNIPER MODE] Stage 1 uncached C/C++ & bootimage sweep complete in ${ELAPSED_COMPILE_MINS}m! Handing off to Stage 2 (Strict S-Tier Final ROM build)..."
+              touch /tmp/sniper_early_handoff
+              exit 0
             else
-              echo ">>> [SNIPER MODE] Only $OBJ_COUNT .o targets found; falling back to normal '$BUILD_TARGET'..."
+              echo ">>> [SNIPER MODE] Only $RAW_OBJ_COUNT .o targets found; falling back to normal '$BUILD_TARGET'..."
               run_soong_ui_with_skip "$SKIP_AFTER_NOTHING" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             fi
           else
             if [ "$SKIP_SOONG_GRAPH" = "1" ]; then
-              echo ">>> [NORMAL MODE + GRAPH CACHE] Jumping straight into Ninja for '$BUILD_TARGET'..."
+              echo ">>> [FINAL ROM MODE + GRAPH CACHE] Jumping straight into Ninja for '$BUILD_TARGET'..."
               run_soong_ui_with_skip "1" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             elif [ "$SOONG_SKIP_PATCHED" = "true" ]; then
-              echo ">>> [NORMAL MODE] Step 1/2: Generating Ninja graph via 'm nothing' (caching for Pass 2+)..."
+              echo ">>> [FINAL ROM MODE] Step 1/2: Generating Ninja graph via 'm nothing' (caching for future passes)..."
               ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing
               touch /tmp/soong_done
               upload_soong_graph 1
-              echo ">>> [NORMAL MODE] Step 2/2: Starting full '$BUILD_TARGET' build..."
+              echo ">>> [FINAL ROM MODE] Step 2/2: Starting full '$BUILD_TARGET' build..."
               run_soong_ui_with_skip "1" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             else
-              echo ">>> [NORMAL MODE] Starting full '$BUILD_TARGET' build directly..."
+              echo ">>> [FINAL ROM MODE] Starting full '$BUILD_TARGET' build directly..."
               run_soong_ui_with_skip "0" "" "$BUILD_TARGET"
               touch /tmp/build_complete
             fi
@@ -1180,8 +1561,9 @@ jobs:
             printf "[%s] %d%%" "$bar" "$pct"
           }
 
-          echo ">>> Starting compile (target=${BUILD_TARGET}, mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo normal), order=${SNIPER_ORDER}, skip_soong=${SKIP_SOONG_GRAPH}, cache_ro=${CCACHE_RO_MODE}, cutoff=${COMPILE_MINS}m)..."
-          USE_SNIPER="$USE_SNIPER" SNIPER_ORDER="$SNIPER_ORDER" BUILD_TARGET="$BUILD_TARGET" COMPILE_MINS="$COMPILE_MINS" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
+          echo ">>> Starting compile (target=${BUILD_TARGET}, mode=$([ "$USE_SNIPER" = "1" ] && echo sniper || echo final_rom), order=${SNIPER_ORDER}, skip_soong=${SKIP_SOONG_GRAPH}, cache_ro=${CCACHE_RO_MODE}, cutoff=${COMPILE_MINS}m)..."
+          USE_SNIPER="$USE_SNIPER" SNIPER_ORDER="$SNIPER_ORDER" CACHE_PRESENT="$CACHE_PRESENT" BUILD_TARGET="$BUILD_TARGET" \
+            COMPILE_MINS="$COMPILE_MINS" START_TS="$START_TS" MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" \
             SKIP_SOONG_GRAPH="$SKIP_SOONG_GRAPH" GRAPH_RESTORED="$GRAPH_RESTORED" SOONG_SKIP_PATCHED="$SOONG_SKIP_PATCHED" \
             REPO_SLUG="$REPO_SLUG" RUN_NUM="$RUN_NUM" GH_TOKEN="$GH_TOKEN" \
             timeout --signal=SIGTERM --kill-after=2m "${COMPILE_MINS}m" bash /tmp/run_compile.sh > /tmp/build.log 2>&1 &
@@ -1190,11 +1572,12 @@ jobs:
           SWAP_REMOVED=$([ -f /swapfile2 ] && echo 0 || echo 1)
           CCACHE_RO_TRIGGERED="$CCACHE_RO_MODE"
           CCACHE_SHEDDED=0
+          PRUNE_WAVE=0
+          LAST_PRUNE_TS="$START_TS"
           LAST_TRIM_TS="$START_TS"
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
 
-            # Parse real Ninja progress (1000+ targets; also matches Sniper's [cur/tot] once soong_done is set)
             NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]{4,}\]' | tail -n 1 || true)
             if [ -z "$NINJA_MATCH" ] && [ -f /tmp/soong_done ]; then
               NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[0-9]+/[0-9]{4,}\]' | tail -n 1 || true)
@@ -1211,7 +1594,7 @@ jobs:
               NINJA_PCT=$(( 10#$N_CUR * 100 / 10#$N_TOT ))
             fi
 
-            # Remove /swapfile2 completely (+24GB disk reclaimed) ONLY once soong_build is gone AND real Ninja is active
+            # Remove /swapfile2 once soong_build is gone AND real Ninja is active
             if [ "$SWAP_REMOVED" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || [ -n "$NINJA_MATCH" ]; }; then
               echo ">>> soong_build finished & Ninja active! Removing /swapfile2 (reclaiming disk; keeping 36GB zstd ZRAM)..."
               if sudo swapoff /swapfile2 2>/dev/null; then
@@ -1224,14 +1607,43 @@ jobs:
               fi
             fi
 
-            # Periodic sync+fstrim + Dynamic CCache Shedding (read_only passes only) + Low-disk guards
+            # Wave-based relatime selective cache pruning + fallback full shedding + low-disk guards
             if [ "$SWAP_REMOVED" -eq 1 ]; then
               CUR_TS=$(date +%s)
               ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
 
-              # Safe Dynamic CCache Shedding: only when started in read_only mode (GitHub Release cache is untouched!)
-              if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$USE_SNIPER" != "1" ] && [ "$CCACHE_SHEDDED" -eq 0 ] && { { [ "${ROOT_FREE_MB:-99999}" -lt 6000 ] && [ "$NINJA_PCT" -ge 65 ]; } || [ "${ROOT_FREE_MB:-99999}" -lt 4000 ]; }; then
-                echo ">>> [CCACHE SHED] Disk tight (${ROOT_FREE_MB}MB free at ${NINJA_PCT}%). Atomically disabling & shedding local read-only ccache (+${CCACHE_SIZE_GB}GB)..."
+              # Tier 1: Wave-based relatime selective pruning (<12GB free on read_only passes) — deletes ONLY already-hit *R files (>2m ago)
+              if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$USE_SNIPER" != "1" ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
+                && [ "${ROOT_FREE_MB:-99999}" -lt 12000 ] && [ $(( CUR_TS - LAST_PRUNE_TS )) -ge 240 ] && [ $(( CUR_TS - START_TS )) -ge 180 ]; then
+                CUTOFF_TS=$(( CUR_TS - 120 ))
+                touch -d "@${CUTOFF_TS}" /tmp/prune_cutoff_marker
+                find ~/evox/.ccache -mindepth 2 -type f -name '*R' \
+                  -anewer /tmp/compile_start_marker ! -anewer /tmp/prune_cutoff_marker \
+                  -print0 2>/dev/null > /tmp/prune_wave.list || true
+                PRUNE_CNT=$(tr -cd '\0' < /tmp/prune_wave.list 2>/dev/null | wc -c || echo 0)
+                if [ "${PRUNE_CNT:-0}" -gt 0 ]; then
+                  touch /tmp/ccache_shedded_partial
+                  BEFORE_FREE_MB="$ROOT_FREE_MB"
+                  xargs -0 -r rm -f < /tmp/prune_wave.list 2>/dev/null || true
+                  rm -f /tmp/prune_wave.list
+                  sync
+                  sudo fstrim ~/evox 2>/dev/null || true
+                  AFTER_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+                  RECLAIMED_MB=$(( AFTER_FREE_MB - BEFORE_FREE_MB ))
+                  PRUNE_WAVE=$(( PRUNE_WAVE + 1 ))
+                  echo ">>> [CCACHE PRUNE WAVE #${PRUNE_WAVE}] Deleted ${PRUNE_CNT} already-hit *R files (unhit cache preserved!) | Reclaimed: ~${RECLAIMED_MB}MB | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}') (${AFTER_FREE_MB}MB)"
+                  ROOT_FREE_MB="$AFTER_FREE_MB"
+                  LAST_TRIM_TS="$CUR_TS"
+                else
+                  rm -f /tmp/prune_wave.list
+                fi
+                LAST_PRUNE_TS="$CUR_TS"
+              fi
+
+              # Tier 2: Full read-only cache shedding fallback if disk still gets tight (<6GB at >=75% Ninja, or <4GB anytime)
+              if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$USE_SNIPER" != "1" ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
+                && { { [ "${ROOT_FREE_MB:-99999}" -lt 6000 ] && [ "$NINJA_PCT" -ge 75 ]; } || [ "${ROOT_FREE_MB:-99999}" -lt 4000 ]; }; then
+                echo ">>> [CCACHE SHED] Disk tight (${ROOT_FREE_MB}MB free at ${NINJA_PCT}%). Atomically disabling & shedding remaining local read-only ccache..."
                 grep -vE '^[[:space:]]*disable[[:space:]]*=' ~/evox/.ccache/ccache.conf 2>/dev/null > ~/evox/.ccache/ccache.conf.tmp || true
                 echo "disable = true" >> ~/evox/.ccache/ccache.conf.tmp
                 mv -f ~/evox/.ccache/ccache.conf.tmp ~/evox/.ccache/ccache.conf
@@ -1243,9 +1655,10 @@ jobs:
                 CCACHE_SHEDDED=1
                 LAST_TRIM_TS=$(date +%s)
                 ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
-                echo ">>> [CCACHE SHED] Complete! Reclaimed space — Phys Disk Free now: $(df -h / | awk 'NR==2{print $4}') (${ROOT_FREE_MB}MB)"
+                echo ">>> [CCACHE SHED] Complete! Phys Disk Free now: $(df -h / | awk 'NR==2{print $4}') (${ROOT_FREE_MB}MB)"
               fi
 
+              # Tier 3: Emergency cutoff (<1.5GB)
               if [ "${ROOT_FREE_MB:-99999}" -lt 1500 ]; then
                 echo ">>> [DISK EMERGENCY] Physical disk <1.5GB (${ROOT_FREE_MB}MB). Stopping Ninja cleanly!"
                 touch /tmp/disk_guard_cutoff
@@ -1277,7 +1690,7 @@ jobs:
               PROG_LINE=" | Soong $(render_bar "$EST_CUR" 230000) (~${EST_CUR}/230000 est | build.ninja: ${NINJA_MB}MB)"
             else
               SOONG_MINS=$(( ( $(date +%s) - START_TS ) / 60 ))
-              PROG_LINE=" | Soong [Analyzing Android.bp... | ${SOONG_MINS}m elapsed]"
+              PROG_LINE=" | Soong [Analyzing Android.bp / Scanning Cache... | ${SOONG_MINS}m elapsed]"
             fi
 
             echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')${PROG_LINE} ==="
@@ -1290,7 +1703,7 @@ jobs:
           set -e
 
           ELAPSED=$(( $(date +%s) - START_TS ))
-          if [ ! -f /tmp/ccache_shedded ]; then
+          if [ ! -f /tmp/ccache_shedded ] && [ ! -f /tmp/ccache_shedded_partial ]; then
             ccache -s -v || ccache -s || true
           fi
 
@@ -1299,7 +1712,7 @@ jobs:
             echo ">>> BUILD COMPLETED SUCCESSFULLY!"
           elif [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/sniper_early_handoff ]; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
-            echo ">>> Sniper early handoff triggered cleanly. Saving warm cache & starting next pass..."
+            echo ">>> Stage 1 Sniper handoff triggered cleanly. Saving warm cache & launching Stage 2 (Strict S-Tier ROM build)..."
           elif [ -f /tmp/disk_guard_cutoff ] || [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
             echo "build_done=false" >> "$GITHUB_OUTPUT"
             echo ">>> Safe cutoff reached (time or 1.5GB disk guard). Continuing to post-build steps..."
@@ -1328,7 +1741,6 @@ jobs:
           sudo swapoff /swapfile2 2>/dev/null || true
           sudo rm -f /swapfile2
 
-          # Free intermediates & symbols if physical root disk is tight (<14GB) before packing release
           ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
           if [ "${ROOT_FREE_MB:-0}" -lt 14000 ]; then
             echo ">>> Physical disk low (${ROOT_FREE_MB}MB); trimming out/soong/.intermediates & symbols before packaging..."
@@ -1403,6 +1815,7 @@ jobs:
               --title "Evolution X Android 17 GMS - OnePlus 9R (Build #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
               gh release delete "soong-graph-${{ github.run_number }}" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+              gh release delete "sniper-done-${{ github.run_number }}" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
               exit 0
             fi
             echo ">>> ROM release upload attempt $i failed, retrying in 15s..."
@@ -1410,14 +1823,15 @@ jobs:
           done
           exit 1
 
-      - name: Save CCache to GitHub Release (Self-Tagged + Atomic Update + Shed Guard + 422-Proof Retries)
+      - name: Save CCache to GitHub Release (Self-Tagged + Atomic Update + Shed Guard + Stage 1 Marker)
         if: (success() || failure()) && steps.check.outputs.skip != 'true' && steps.compile.outputs.compile_started == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_DONE: ${{ steps.compile.outputs.build_done }}
           CCACHE_BEFORE: ${{ steps.compile.outputs.ccache_before }}
           CCACHE_RO_START: ${{ steps.compile.outputs.ccache_ro_start }}
-          CACHE_RESTORED: ${{ steps.sync.outputs.cache_restored }}
+          USE_SNIPER_STEP: ${{ steps.compile.outputs.use_sniper }}
+          CACHE_FROM_SELF: ${{ steps.sync.outputs.cache_from_self }}
           ROM_UPLOAD_OUTCOME: ${{ steps.rom_upload.outcome }}
           JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
         run: |
@@ -1425,13 +1839,28 @@ jobs:
           sudo swapoff /swapfile2 2>/dev/null || true
           sudo rm -rf /swapfile2 /tmp/rom_release
 
-          # CRITICAL GUARD: Never upload if local cache was shed mid-build or ran in read_only mode from start
-          if [ -f /tmp/ccache_shedded ] || [ "$CCACHE_RO_START" = "true" ]; then
-            echo ">>> CCache ran in read_only/shedded mode — existing GitHub Release cache is 100% intact. Skipping upload!"
+          mark_stage1_done_if_needed() {
+            if [ "$USE_SNIPER_STEP" = "true" ]; then
+              for m_try in 1 2 3; do
+                gh release delete "sniper-done-${{ github.run_number }}" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+                sleep 3
+                if gh release create "sniper-done-${{ github.run_number }}" \
+                  -R "${{ github.repository }}" \
+                  --title "Stage 1 Sniper Complete (Build #${{ github.run_number }})" \
+                  --notes "Marker indicating Stage 1 Sniper finished with no new cache upload needed; triggers Stage 2 (Strict S-Tier ROM build)."; then
+                  break
+                fi
+                sleep 5
+              done
+            fi
+          }
+
+          # CRITICAL GUARD: Never upload if local cache was pruned/shed mid-build or ran in read_only mode from start
+          if [ -f /tmp/ccache_shedded ] || [ -f /tmp/ccache_shedded_partial ] || [ "$CCACHE_RO_START" = "true" ]; then
+            echo ">>> CCache ran in read_only/pruned mode — existing GitHub Release cache is 100% intact. Skipping upload!"
             exit 0
           fi
 
-          # If ROM is already safely uploaded and <15m left before 360m hard limit, exit green immediately
           ELAPSED_MINS=$(( ($(date +%s) - ${JOB_START_TS:-$(date +%s)}) / 60 ))
           REMAINING_MINS=$(( 360 - ELAPSED_MINS ))
           if [ "$BUILD_DONE" = "true" ] && [ "$ROM_UPLOAD_OUTCOME" = "success" ] && [ "$REMAINING_MINS" -lt 15 ]; then
@@ -1441,6 +1870,7 @@ jobs:
 
           if [ ! -d ~/evox/.ccache ]; then
             echo ">>> No ~/evox/.ccache directory found; skipping upload."
+            mark_stage1_done_if_needed
             exit 0
           fi
 
@@ -1453,10 +1883,12 @@ jobs:
 
           if [ "$CCACHE_MB" -lt 100 ]; then
             echo ">>> CCache only ${CCACHE_MB}MB; skipping upload to protect existing cache."
+            mark_stage1_done_if_needed
             exit 0
           fi
-          if [ "$CACHE_RESTORED" = "true" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 30)) ] && [ "$NEW_CACHE_FILES" -lt 50 ]; then
-            echo ">>> Cache already warm (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB, ${NEW_CACHE_FILES} new files). Skipping redundant upload to start next pass faster!"
+          if [ "$CACHE_FROM_SELF" = "true" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 30)) ] && [ "$NEW_CACHE_FILES" -lt 50 ]; then
+            echo ">>> Local standalone cache already warm (${CCACHE_BEFORE}MB -> ${CCACHE_MB}MB, ${NEW_CACHE_FILES} new files). Skipping redundant upload to start Stage 2 faster!"
+            mark_stage1_done_if_needed
             exit 0
           fi
           if [ -z "$BUILD_DONE" ] && [ "$CCACHE_MB" -le $((CCACHE_BEFORE + 50)) ] && [ "$NEW_CACHE_FILES" -lt 200 ]; then
