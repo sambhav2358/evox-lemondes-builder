@@ -1103,9 +1103,11 @@ jobs:
               if not pathlib.Path(p).exists():
                   continue
               print(f"    Pinning {p}: {old_sha[:10]} -> {want_sha[:10]}")
-              r = subprocess.run(["git", "-C", p, "fetch", "--depth=50", "origin", want_sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              rem = subprocess.check_output(["git", "-C", p, "remote"], text=True).splitlines()
+              rem_name = rem[0].strip() if rem else "origin"
+              r = subprocess.run(["git", "-C", p, "fetch", "--depth=50", rem_name, want_sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               if r.returncode != 0:
-                  subprocess.run(["git", "-C", p, "fetch", "--unshallow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  subprocess.run(["git", "-C", p, "fetch", "--unshallow", rem_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               c = subprocess.run(["git", "-C", p, "checkout", "-f", want_sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               if c.returncode == 0:
                   cur[p] = want_sha
