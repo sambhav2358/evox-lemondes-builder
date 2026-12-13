@@ -164,7 +164,6 @@ jobs:
             fi
           else
             ACTIVE_STAGE="rom"
-            # Stage 2 (Final ROM Build): STRICT S-TIER ONLY across passes 1..99
             REQ_SCORE="$ROM_MIN_VM_SCORE"
           fi
 
@@ -804,7 +803,7 @@ jobs:
             LC_ALL=C sort -u /tmp/tree_revs.txt
             echo "OUTPUT_MODE=${OUTPUT_MODE}"
             echo "USE_D8=${USE_D8}"
-            echo "GRAPH_SCHEMA=v4-cnb-d8-strip"
+            echo "GRAPH_SCHEMA=v5-cnb-d8-strip"
             sha256sum "$GITHUB_WORKSPACE/lemonades.xml"
           ) | sha256sum | awk '{print $1}' )
           echo ">>> [MANIFEST SHA] ${MANIFEST_SHA} (from $(wc -l < /tmp/tree_revs.txt) repos)"
@@ -983,7 +982,7 @@ jobs:
           fi
           grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
 
-          # Auto-heal upstream EvoX cnb / A17 CP2A Android.bp mismatches (goldfish c2, camera_package_name_defaults, ALL missing team modules)
+          # Auto-heal upstream EvoX cnb / A17 CP2A Android.bp mismatches (goldfish c2, camera_package_name_defaults, CTS media aconfig, ALL missing team modules)
           python3 - <<'PY'
           import os, pathlib, re
 
@@ -1031,6 +1030,18 @@ jobs:
               if '"camera_package_name_defaults"' in ctxt:
                   cam_bp.write_text(ctxt.rstrip() + '\n\ncc_defaults {\n    name: "camera_package_name_defaults",\n}\n')
                   print(">>> Added fallback cc_defaults for camera_package_name_defaults")
+
+          cts_media_bp = pathlib.Path("cts/hostsidetests/media/Android.bp")
+          if cts_media_bp.exists() and "android.media.reliability-aconfig-java" not in all_defined_names:
+              mtxt = cts_media_bp.read_text(errors="ignore")
+              if '"android.media.reliability-aconfig-java"' in mtxt:
+                  new_mtxt = re.sub(r'(?m)^[ \t]*"android\.media\.reliability-aconfig-java"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', mtxt)
+                  if new_mtxt == mtxt:
+                      new_mtxt = re.sub(r'"android\.media\.reliability-aconfig-java"\s*,\s*', '', new_mtxt)
+                      new_mtxt = re.sub(r',\s*"android\.media\.reliability-aconfig-java"', '', new_mtxt)
+                  if new_mtxt != mtxt:
+                      cts_media_bp.write_text(new_mtxt)
+                      print(">>> Removed undefined android.media.reliability-aconfig-java from cts/hostsidetests/media/Android.bp")
 
           missing_teams = sorted(referenced_teams - all_defined_names)
           if missing_teams:
@@ -1363,7 +1374,7 @@ jobs:
           echo "build_target=${BUILD_TARGET}" >> "$GITHUB_OUTPUT"
           rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/graph_stage_done /tmp/disk_guard_cutoff \
             /tmp/ccache_shedded /tmp/ccache_shedded_partial /tmp/evo_objs.txt /tmp/evo_objs_raw.txt \
-            /tmp/evo_chunk_* /tmp/ninja_inputs.err /tmp/already_cached_objs.txt /tmp/ccache_scan_t*.txt /tmp/prune_wave.list /tmp/prune_cutoff_marker
+            /tmp/evo_chunk_* /tmp/ninja_inputs.err /tmp/already_cached_objs.txt /tmp/ccache_scan_t*.txt /tmp/prune_wave.list /tmp/prune_cutoff_marker /tmp/soong_try.log
           touch /tmp/compile_start_marker
           START_TS=$(date +%s)
 
@@ -1376,7 +1387,88 @@ jobs:
           SKIP_AFTER_NOTHING=$([ "$SOONG_SKIP_PATCHED" = "true" ] && echo "1" || echo "0")
 
           run_soong_nothing() {
-            GOMEMLIMIT=30GiB GOGC=80 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing
+            local attempt rc healed
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+              rm -f /tmp/soong_try.log
+              set +e
+              GOMEMLIMIT=30GiB GOGC=80 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing 2>&1 | tee /tmp/soong_try.log
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" -eq 0 ]; then
+                set -e
+                return 0
+              fi
+              if [ "$rc" -eq 130 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 143 ]; then
+                set -e
+                return "$rc"
+              fi
+              healed=$(python3 - /tmp/soong_try.log <<'PY'
+          import pathlib, re, sys
+
+          log = pathlib.Path(sys.argv[1]).read_text(errors="ignore")
+          pat = re.compile(r'error:\s+([^\s:]+Android\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
+          matches = list(dict.fromkeys(pat.findall(log)))
+          if not matches:
+              print("0")
+              raise SystemExit(0)
+
+          def is_safe_non_rom(bp_rel: str) -> bool:
+              p = "/" + bp_rel.lstrip("./")
+              return (
+                  p.startswith(("/cts/", "/vts/", "/gts/", "/mts/", "/device/generic/", "/development/", "/platform_testing/"))
+                  or "/tests/" in p
+                  or "/hostsidetests/" in p
+                  or "/cts/" in p
+                  or "/vts/" in p
+              )
+
+          fixed = 0
+          for bp_rel, line_s, mod_name, dep in matches:
+              bp = pathlib.Path(bp_rel)
+              if not bp.exists():
+                  continue
+              txt = bp.read_text(errors="ignore")
+              new_txt = txt
+
+              if is_safe_non_rom(bp_rel):
+                  esc = re.escape(dep)
+                  new_txt = re.sub(rf'(?m)^[ \t]*":?{esc}"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', new_txt)
+                  if new_txt == txt:
+                      new_txt = re.sub(rf'":?{esc}"\s*,\s*', '', new_txt)
+                      new_txt = re.sub(rf',\s*":?{esc}"', '', new_txt)
+                      new_txt = re.sub(rf'\[\s*":?{esc}"\s*\]', '[]', new_txt)
+                  if new_txt == txt:
+                      new_txt = re.sub(rf'(?m)^[ \t]*[a-zA-Z0-9_]+[ \t]*:[ \t]*":?{esc}"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', new_txt)
+                  if new_txt != txt:
+                      bp.write_text(new_txt)
+                      sys.stderr.write(f">>> [SOONG AUTO-HEAL] Removed undefined '{dep}' from non-ROM {bp_rel} ({mod_name})\n")
+                      fixed += 1
+              elif dep.endswith(("-defaults", "_defaults")):
+                  if f'name: "{dep}"' not in txt:
+                      lines = txt.splitlines()
+                      idx = max(0, int(line_s) - 1)
+                      hdr = "\n".join(lines[max(0, idx - 3):min(len(lines), idx + 2)])
+                      kind = "java_defaults" if re.search(r'\b(java_|android_)', hdr) else "cc_defaults"
+                      bp.write_text(txt.rstrip() + f'\n\n{kind} {{\n    name: "{dep}",\n}}\n')
+                      sys.stderr.write(f">>> [SOONG AUTO-HEAL] Added fallback {kind} '{dep}' in {bp_rel}\n")
+                      fixed += 1
+              elif dep.startswith("trendy_team_"):
+                  if f'name: "{dep}"' not in txt:
+                      bp.write_text(txt.rstrip() + f'\n\nteam {{\n    name: "{dep}",\n    trendy_team_id: "0",\n}}\n')
+                      sys.stderr.write(f">>> [SOONG AUTO-HEAL] Added fallback team '{dep}' in {bp_rel}\n")
+                      fixed += 1
+
+          print(str(fixed))
+          PY
+              )
+              set -e
+              if [ "${healed:-0}" -gt 0 ]; then
+                echo ">>> [SOONG AUTO-HEAL] Patched ${healed} undefined module ref(s) on attempt ${attempt}/15; retrying soong_build..."
+              else
+                echo ">>> [SOONG AUTO-HEAL] No safe auto-heal rule matched (exit $rc); stopping."
+                return "$rc"
+              fi
+            done
+            return "$rc"
           }
 
           run_soong_ui_with_skip() {
