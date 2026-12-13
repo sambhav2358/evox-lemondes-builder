@@ -587,7 +587,7 @@ jobs:
           lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || true
           df -h / /mnt ~/evox 2>/dev/null || df -h / ~/evox
 
-      - name: Repo Sync (-darwin Pruned) + Manifest Fingerprint + Overlapped Cache & Graph Download
+      - name: Repo Sync (-darwin Pruned) + frameworks/av QPR2 Guard + Manifest Fingerprint + Overlapped Cache & Graph Download
         id: sync
         if: steps.check.outputs.skip != 'true'
         env:
@@ -799,28 +799,57 @@ jobs:
           record_batch_revs /tmp/batch2.txt
           find .repo -name "*.pack" -delete
 
+          # Auto-swap lagging Evolution-X/frameworks_av to LineageOS/android_frameworks_av (lineage-24.2) if EvoX lacks QPR2 modules
+          # Auto-skips cleanly once Evolution-X/frameworks_av is rebased upstream.
+          if [ -d frameworks/av ]; then
+            AV_HAS_MR=$(grep -rn '"android\.media\.mediarecorder-aconfig-java"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            AV_HAS_REL=$(grep -rn '"android\.media\.reliability-aconfig-java"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            AV_HAS_C2V2=$(grep -rn '"libcodec2-aidl-V2-defaults"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            if [ -z "$AV_HAS_MR" ] || [ -z "$AV_HAS_REL" ] || [ -z "$AV_HAS_C2V2" ]; then
+              echo ">>> [FRAMEWORKS_AV GUARD] Evolution-X/frameworks_av missing QPR2 modules (mediarecorder=$([ -n "$AV_HAS_MR" ] && echo OK || echo MISS), reliability=$([ -n "$AV_HAS_REL" ] && echo OK || echo MISS), c2-v2=$([ -n "$AV_HAS_C2V2" ] && echo OK || echo MISS)). Checking LineageOS/android_frameworks_av (lineage-24.2)..."
+              rm -rf /tmp/los_frameworks_av
+              if git clone --depth=1 -b lineage-24.2 https://github.com/LineageOS/android_frameworks_av /tmp/los_frameworks_av 2>/dev/null; then
+                LOS_MR=$(grep -rn '"android\.media\.mediarecorder-aconfig-java"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                LOS_REL=$(grep -rn '"android\.media\.reliability-aconfig-java"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                LOS_C2V2=$(grep -rn '"libcodec2-aidl-V2-defaults"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                if [ -n "$LOS_MR" ] || [ -n "$LOS_REL" ] || [ -n "$LOS_C2V2" ]; then
+                  echo ">>> [FRAMEWORKS_AV GUARD] LineageOS/android_frameworks_av (lineage-24.2) has QPR2 modules (mediarecorder=$([ -n "$LOS_MR" ] && echo OK || echo MISS), reliability=$([ -n "$LOS_REL" ] && echo OK || echo MISS), c2-v2=$([ -n "$LOS_C2V2" ] && echo OK || echo MISS))! Swapping frameworks/av cleanly..."
+                  rm -rf frameworks/av
+                  mv /tmp/los_frameworks_av frameworks/av
+                  NEW_AV_REV=$(git -C frameworks/av rev-parse HEAD 2>/dev/null || echo "UNKNOWN")
+                  grep -v '^frameworks/av ' /tmp/tree_revs.txt > /tmp/tree_revs.tmp || true
+                  mv /tmp/tree_revs.tmp /tmp/tree_revs.txt
+                  echo "frameworks/av ${NEW_AV_REV}" >> /tmp/tree_revs.txt
+                  echo ">>> [FRAMEWORKS_AV GUARD] Swapped to LineageOS/android_frameworks_av@${NEW_AV_REV}!"
+                else
+                  echo ">>> [FRAMEWORKS_AV GUARD] LineageOS lineage-24.2 also lacks those modules; keeping Evolution-X/frameworks_av."
+                  rm -rf /tmp/los_frameworks_av
+                fi
+              else
+                echo ">>> [FRAMEWORKS_AV GUARD] Failed to clone LineageOS/android_frameworks_av (lineage-24.2); keeping Evolution-X/frameworks_av."
+              fi
+            else
+              echo ">>> [FRAMEWORKS_AV GUARD] Evolution-X/frameworks_av already has QPR2 modules — no swap needed!"
+            fi
+          fi
+
+          echo ">>> [UPSTREAM REPO DRIFT AUDIT]"
+          for rp in frameworks/av frameworks/base frameworks/native external/abseil-cpp vendor/evolution vendor/lineage packages/apps/Settings packages/apps/LineageParts build/soong hardware/oplus device/oneplus/sm8250-common device/oneplus/lemonades; do
+            if [ -d "$rp/.git" ] || [ -f "$rp/.git" ]; then
+              info=$(git -C "$rp" log -1 --format="%cs %h %s" 2>/dev/null || echo "N/A")
+              echo "    ${rp}: ${info}"
+            fi
+          done
+
           MANIFEST_SHA=$( (
             LC_ALL=C sort -u /tmp/tree_revs.txt
             echo "OUTPUT_MODE=${OUTPUT_MODE}"
             echo "USE_D8=${USE_D8}"
-            echo "GRAPH_SCHEMA=v5-cnb-d8-strip"
+            echo "GRAPH_SCHEMA=v8-cnb-d8-fp-avguard"
             sha256sum "$GITHUB_WORKSPACE/lemonades.xml"
           ) | sha256sum | awk '{print $1}' )
           echo ">>> [MANIFEST SHA] ${MANIFEST_SHA} (from $(wc -l < /tmp/tree_revs.txt) repos)"
           echo "manifest_sha=${MANIFEST_SHA}" >> "$GITHUB_OUTPUT"
-
-          echo ">>> [RESOURCE SANITY CHECK]"
-          for chk in \
-            "packages/apps/LineageParts/res:ic_keyboard" \
-            "packages/apps/LineageParts/res:ic_ink_pen" \
-            "packages/apps/LMOFreeform/app/src/main/res:ic_screenshot"; do
-            dir="${chk%%:*}"
-            pat="${chk##*:}"
-            if [ -d "$dir" ]; then
-              found=$(find "$dir" -name "${pat}.*" 2>/dev/null | head -n 1 || true)
-              echo "    ${dir} -> ${pat}: ${found:-MISSING}"
-            fi
-          done
 
           set +e
           wait $CCACHE_DL_PID
@@ -879,7 +908,7 @@ jobs:
           fi
           df -h / ~/evox
 
-      - name: Configure Target & Compile (Graph-Only / Uncached Sniper / Strict S-Tier Final ROM + Classic Ninja)
+      - name: Configure Target & Compile (Verified FP HAL + Soong Auto-Heal / Full .bp Audit + Classic Ninja)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -973,16 +1002,93 @@ jobs:
                       print(">>> Trimmed locales in:", rel)
           PY
 
-          if ! grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
-            if grep -rn 'name: "android.hardware.biometrics.fingerprint-service.oplus"' device/ hardware/ vendor/ 2>/dev/null; then
-              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i 's/android.hardware.biometrics.fingerprint-service.oneplus/android.hardware.biometrics.fingerprint-service.oplus/g'
-            else
-              grep -rl "android.hardware.biometrics.fingerprint-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.fingerprint-service.oneplus/d'
-            fi
-          fi
-          grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
+          # STRICT ONEPLUS/OPLUS FINGERPRINT HAL VERIFIER & RESOLVER (NEVER silently deletes fingerprint HAL!)
+          python3 - <<'PY'
+          import pathlib, re, sys
 
-          # Auto-heal upstream EvoX cnb / A17 CP2A Android.bp mismatches (goldfish c2, camera_package_name_defaults, CTS media aconfig, ALL missing team modules)
+          fp_modules = []
+          for root in ("hardware/oplus/fingerprint", "hardware/oplus", "hardware/oneplus", "device/oneplus"):
+              rp = pathlib.Path(root)
+              if not rp.exists():
+                  continue
+              for bp in sorted(rp.rglob("Android.bp")):
+                  txt = bp.read_text(errors="ignore")
+                  if "biometrics.fingerprint" not in txt:
+                      continue
+                  for m in re.finditer(r'(?ms)\b(cc_binary|cc_prebuilt_binary)\s*\{[^}]*?\bname\s*:\s*"([^"]*biometrics\.fingerprint[^"]*)"', txt):
+                      entry = (m.group(2), str(bp))
+                      if entry not in fp_modules:
+                          fp_modules.append(entry)
+
+          print(">>> [FINGERPRINT HAL AUDIT] Discovered fingerprint service binaries:")
+          for name, bp in fp_modules:
+              print(f"    - {name} ({bp})")
+
+          odm_fp = list(pathlib.Path("vendor/oneplus").rglob("*biometrics.fingerprint*")) if pathlib.Path("vendor/oneplus").exists() else []
+          print(f">>> [FINGERPRINT HAL AUDIT] Vendor ODM fingerprint blobs found: {len(odm_fp)}")
+          for f in odm_fp[:6]:
+              print(f"    - {f}")
+
+          udfps_mods = []
+          if pathlib.Path("hardware/oplus/sensors").exists():
+              for bp in pathlib.Path("hardware/oplus/sensors").rglob("Android.bp"):
+                  for m in re.finditer(r'\bname\s*:\s*"(sensors\.[^"]+)"', bp.read_text(errors="ignore")):
+                      udfps_mods.append(m.group(1))
+          print(f">>> [FINGERPRINT HAL AUDIT] hardware/oplus/sensors modules: {', '.join(sorted(set(udfps_mods))) or 'NONE'}")
+
+          dev_root = pathlib.Path("device/oneplus")
+          mk_refs = []
+          if dev_root.exists():
+              for mk in sorted(dev_root.rglob("*.mk")):
+                  txt = mk.read_text(errors="ignore")
+                  for m in re.finditer(r'android\.hardware\.biometrics\.fingerprint[^\s\\]+', txt):
+                      mk_refs.append((str(mk), m.group(0)))
+          print(f">>> [FINGERPRINT HAL AUDIT] device/oneplus/*.mk references: {mk_refs or 'NONE'}")
+
+          avail_names = {n for n, _ in fp_modules}
+          preferred = None
+          for cand in (
+              "android.hardware.biometrics.fingerprint-service.oplus",
+              "android.hardware.biometrics.fingerprint-service.oneplus",
+              "android.hardware.biometrics.fingerprint@2.3-service.oplus",
+          ):
+              if cand in avail_names:
+                  preferred = cand
+                  break
+          if preferred is None and fp_modules:
+              preferred = fp_modules[0][0]
+
+          if not preferred:
+              print(">>> [FINGERPRINT HAL ERROR] No fingerprint service binary found in hardware/oplus, hardware/oneplus, or device/oneplus!")
+              if pathlib.Path("hardware/oplus/fingerprint").exists():
+                  for p in sorted(pathlib.Path("hardware/oplus/fingerprint").rglob("*")):
+                      print("   ", p)
+              sys.exit(1)
+
+          print(f">>> [FINGERPRINT HAL RESOLVED] Active target module: {preferred}")
+          if dev_root.exists():
+              for mk in sorted(dev_root.rglob("*.mk")):
+                  txt = mk.read_text(errors="ignore")
+                  new_txt = txt
+                  for ref in set(re.findall(r'android\.hardware\.biometrics\.fingerprint[^\s\\]+', txt)):
+                      if ref not in avail_names and ("-service" in ref):
+                          new_txt = new_txt.replace(ref, preferred)
+                          print(f">>> [FINGERPRINT HAL REMAP] {mk}: {ref} -> {preferred}")
+                  if new_txt != txt:
+                      mk.write_text(new_txt)
+
+          all_dev_mk = "\n".join(p.read_text(errors="ignore") for p in dev_root.rglob("*.mk")) if dev_root.exists() else ""
+          if preferred not in all_dev_mk:
+              lmk = pathlib.Path("device/oneplus/lemonades/lineage_lemonades.mk")
+              lmk.write_text(lmk.read_text(errors="ignore").rstrip() + f"\n\n# Verified Oplus Fingerprint HAL\nPRODUCT_PACKAGES += {preferred}\n")
+              print(f">>> [FINGERPRINT HAL ENFORCED] Added {preferred} to {lmk}")
+          PY
+
+          if ! grep -rn 'name: "android.hardware.biometrics.face-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
+            grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
+          fi
+
+          # Pre-build *.bp auto-healer (scans all *.bp files; auto-skips once upstream fixes them)
           python3 - <<'PY'
           import os, pathlib, re
 
@@ -994,28 +1100,29 @@ jobs:
 
           for dirpath, dirnames, filenames in os.walk("."):
               dirnames[:] = [d for d in dirnames if d not in skip_dirs]
-              if "Android.bp" not in filenames:
-                  continue
-              bp = pathlib.Path(dirpath) / "Android.bp"
-              raw = bp.read_text(errors="ignore")
-              if "name:" not in raw and "default_team" not in raw and "trendy_team_" not in raw:
-                  continue
-              clean = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
-              clean = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean)
-              for m in re.finditer(r'\bname\s*:\s*"([^"]+)"', clean):
-                  all_defined_names.add(m.group(1))
-              for m in re.finditer(r'\bdefault_team\s*:\s*"([^"]+)"', clean):
-                  referenced_teams.add(m.group(1))
-              for m in re.finditer(r'\bteam\s*:\s*"(trendy_team_[^"]+)"', clean):
-                  referenced_teams.add(m.group(1))
-              if template_block is None and "trendy_team_aaos_framework" in clean:
-                  tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"trendy_team_aaos_framework"[^}]*\}', clean)
-                  if tm:
-                      template_file, template_block = bp, tm.group(0)
-              elif template_block is None and "trendy_team_id" in clean:
-                  tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"[^"]+"[^}]*\}', clean)
-                  if tm:
-                      template_file, template_block = bp, tm.group(0)
+              for fname in filenames:
+                  if not fname.endswith(".bp"):
+                      continue
+                  bp = pathlib.Path(dirpath) / fname
+                  raw = bp.read_text(errors="ignore")
+                  if "name:" not in raw and "default_team" not in raw and "trendy_team_" not in raw:
+                      continue
+                  clean = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
+                  clean = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean)
+                  for m in re.finditer(r'\bname\s*:\s*"([^"]+)"', clean):
+                      all_defined_names.add(m.group(1))
+                  for m in re.finditer(r'\bdefault_team\s*:\s*"([^"]+)"', clean):
+                      referenced_teams.add(m.group(1))
+                  for m in re.finditer(r'\bteam\s*:\s*"(trendy_team_[^"]+)"', clean):
+                      referenced_teams.add(m.group(1))
+                  if template_block is None and "trendy_team_aaos_framework" in clean:
+                      tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"trendy_team_aaos_framework"[^}]*\}', clean)
+                      if tm:
+                          template_file, template_block = bp, tm.group(0)
+                  elif template_block is None and "trendy_team_id" in clean:
+                      tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"[^"]+"[^}]*\}', clean)
+                      if tm:
+                          template_file, template_block = bp, tm.group(0)
 
           goldfish_bp = pathlib.Path("device/generic/goldfish/codecs/c2/Android.bp")
           if goldfish_bp.exists() and "libcodec2-aidl-V2-defaults" not in all_defined_names:
@@ -1042,6 +1149,117 @@ jobs:
                   if new_mtxt != mtxt:
                       cts_media_bp.write_text(new_mtxt)
                       print(">>> Removed undefined android.media.reliability-aconfig-java from cts/hostsidetests/media/Android.bp")
+
+          absl_bp = pathlib.Path("external/abseil-cpp/Android.bp")
+          if absl_bp.exists() and "libabsl" not in all_defined_names:
+              raw_ab = absl_bp.read_text(errors="ignore")
+              clean_ab = re.sub(r'/\*.*?\*/', '', raw_ab, flags=re.S)
+              clean_ab = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean_ab)
+              blocks = []
+              i, n = 0, len(clean_ab)
+              while i < n:
+                  m = re.search(r'(?m)^[ \t]*([a-zA-Z0-9_]+)\s*\{', clean_ab[i:])
+                  if not m:
+                      break
+                  kind = m.group(1)
+                  start = i + m.start()
+                  pos = i + m.end()
+                  depth = 1
+                  in_str = False
+                  while pos < n and depth > 0:
+                      ch = clean_ab[pos]
+                      if ch == '"' and (pos == 0 or clean_ab[pos - 1] != '\\'):
+                          in_str = not in_str
+                      elif not in_str:
+                          if ch == '{':
+                              depth += 1
+                          elif ch == '}':
+                              depth -= 1
+                      pos += 1
+                  body = clean_ab[start:pos]
+                  nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+                  if nm:
+                      blocks.append((kind, nm.group(1), body))
+                  i = pos
+
+              defaults_map = {name: body for kind, name, body in blocks if kind == "cc_defaults"}
+              def merged_body(body):
+                  out = body
+                  dm = re.search(r'\bdefaults\s*:\s*\[([^\]]*)\]', body, flags=re.S)
+                  if dm:
+                      for d in re.findall(r'"([^"]+)"', dm.group(1)):
+                          if d in defaults_map:
+                              out += "\n" + defaults_map[d]
+                  return out
+
+              core_want = [
+                  "absl_base", "absl_strings", "absl_strings_string_view",
+                  "absl_types_optional", "absl_types_span", "absl_types_variant",
+                  "absl_memory", "absl_utility", "absl_algorithm", "absl_algorithm_container",
+                  "absl_numeric_bits", "absl_numeric_int128", "absl_meta_type_traits",
+                  "absl_cleanup", "absl_synchronization", "absl_time", "absl_status",
+                  "absl_status_statusor", "absl_hash", "absl_container_flat_hash_map",
+                  "absl_container_flat_hash_set", "absl_container_inlined_vector",
+                  "absl_container_fixed_array", "absl_functional_any_invocable",
+                  "absl_functional_function_ref", "absl_log_absl_check", "absl_log_absl_log",
+              ]
+              static_map = {name: merged_body(body) for kind, name, body in blocks if kind in ("cc_library_static", "cc_library")}
+              chosen = []
+              apex_line = '    apex_available: ["//apex_available:platform", "//apex_available:anyapex"],'
+              min_sdk_line = '    min_sdk_version: "29",'
+
+              if "absl_base" in static_map:
+                  base_txt = static_map["absl_base"]
+                  am = re.search(r'\bapex_available\s*:\s*\[[^\]]*\]', base_txt, flags=re.S)
+                  if am:
+                      apex_line = "    " + re.sub(r'\s+', ' ', am.group(0)).strip() + ","
+                  mm = re.search(r'\bmin_sdk_version\s*:\s*"([^"]+)"', base_txt)
+                  if mm:
+                      min_sdk_line = f'    min_sdk_version: "{mm.group(1)}",'
+
+              for cname in core_want:
+                  b = static_map.get(cname, "")
+                  if b and re.search(r'\bvendor_available\s*:\s*true\b', b) and re.search(r'\bhost_supported\s*:\s*true\b', b):
+                      chosen.append(cname)
+
+              if chosen:
+                  libs_str = "\n".join(f'        "{c}",' for c in chosen)
+                  libabsl_block = (
+                      "\n\n// CI_LIBABSL_SHIM_START\n"
+                      "cc_library_static {\n"
+                      '    name: "libabsl",\n'
+                      "    host_supported: true,\n"
+                      "    vendor_available: true,\n"
+                      f"{apex_line}\n"
+                      f"{min_sdk_line}\n"
+                      '    export_include_dirs: ["."],\n'
+                      "    whole_static_libs: [\n"
+                      f"{libs_str}\n"
+                      "    ],\n"
+                      "    export_static_lib_headers: [\n"
+                      f"{libs_str}\n"
+                      "    ],\n"
+                      '    visibility: ["//visibility:public"],\n'
+                      "}\n"
+                      "// CI_LIBABSL_SHIM_END\n"
+                  )
+              else:
+                  libabsl_block = (
+                      "\n\n// CI_LIBABSL_SHIM_START\n"
+                      "cc_library_static {\n"
+                      '    name: "libabsl",\n'
+                      "    host_supported: true,\n"
+                      "    vendor_available: true,\n"
+                      f"{apex_line}\n"
+                      f"{min_sdk_line}\n"
+                      '    export_include_dirs: ["."],\n'
+                      '    visibility: ["//visibility:public"],\n'
+                      "}\n"
+                      "// CI_LIBABSL_SHIM_END\n"
+                  )
+              absl_bp.write_text(raw_ab.rstrip() + libabsl_block)
+              all_defined_names.add("libabsl")
+              print(f">>> Added compatibility cc_library_static 'libabsl' ({len(chosen)} vendor+host absl_* libs)")
 
           missing_teams = sorted(referenced_teams - all_defined_names)
           if missing_teams:
@@ -1372,9 +1590,10 @@ jobs:
           echo "use_graph_only=$([ "$USE_GRAPH_ONLY" = "1" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "compile_started=true" >> "$GITHUB_OUTPUT"
           echo "build_target=${BUILD_TARGET}" >> "$GITHUB_OUTPUT"
-          rm -f /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/graph_stage_done /tmp/disk_guard_cutoff \
+          rm -rf /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/graph_stage_done /tmp/disk_guard_cutoff \
             /tmp/ccache_shedded /tmp/ccache_shedded_partial /tmp/evo_objs.txt /tmp/evo_objs_raw.txt \
-            /tmp/evo_chunk_* /tmp/ninja_inputs.err /tmp/already_cached_objs.txt /tmp/ccache_scan_t*.txt /tmp/prune_wave.list /tmp/prune_cutoff_marker /tmp/soong_try.log
+            /tmp/evo_chunk_* /tmp/ninja_inputs.err /tmp/already_cached_objs.txt /tmp/ccache_scan_t*.txt \
+            /tmp/prune_wave.list /tmp/prune_cutoff_marker /tmp/soong_try.log /tmp/soong_audit_report.txt /tmp/soong_audit_bak
           touch /tmp/compile_start_marker
           START_TS=$(date +%s)
 
@@ -1387,8 +1606,8 @@ jobs:
           SKIP_AFTER_NOTHING=$([ "$SOONG_SKIP_PATCHED" = "true" ] && echo "1" || echo "0")
 
           run_soong_nothing() {
-            local attempt rc healed
-            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            local attempt rc healed probe_rc audit_pass probed
+            for attempt in $(seq 1 20); do
               rm -f /tmp/soong_try.log
               set +e
               GOMEMLIMIT=30GiB GOGC=80 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing 2>&1 | tee /tmp/soong_try.log
@@ -1405,23 +1624,43 @@ jobs:
           import pathlib, re, sys
 
           log = pathlib.Path(sys.argv[1]).read_text(errors="ignore")
-          pat = re.compile(r'error:\s+([^\s:]+Android\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
+          fixed = 0
+
+          absl_bp = pathlib.Path("external/abseil-cpp/Android.bp")
+          if absl_bp.exists() and ('"libabsl"' in log or "external/abseil-cpp/Android.bp" in log):
+              atxt = absl_bp.read_text(errors="ignore")
+              if "// CI_LIBABSL_SHIM_START" in atxt and "whole_static_libs" in atxt:
+                  minimal = (
+                      "// CI_LIBABSL_SHIM_START\n"
+                      "cc_library_static {\n"
+                      '    name: "libabsl",\n'
+                      "    host_supported: true,\n"
+                      "    vendor_available: true,\n"
+                      '    export_include_dirs: ["."],\n'
+                      '    visibility: ["//visibility:public"],\n'
+                      "}\n"
+                      "// CI_LIBABSL_SHIM_END"
+                  )
+                  new_atxt = re.sub(r'// CI_LIBABSL_SHIM_START.*?// CI_LIBABSL_SHIM_END', minimal, atxt, flags=re.S)
+                  if new_atxt != atxt:
+                      absl_bp.write_text(new_atxt)
+                      sys.stderr.write(">>> [SOONG AUTO-HEAL] Simplified libabsl shim to header-only fallback after variant clash\n")
+                      fixed += 1
+
+          pat = re.compile(r'error:\s+([^\s:]+\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
           matches = list(dict.fromkeys(pat.findall(log)))
-          if not matches:
-              print("0")
-              raise SystemExit(0)
 
           def is_safe_non_rom(bp_rel: str) -> bool:
               p = "/" + bp_rel.lstrip("./")
               return (
                   p.startswith(("/cts/", "/vts/", "/gts/", "/mts/", "/device/generic/", "/development/", "/platform_testing/"))
                   or "/tests/" in p
+                  or "/test/" in p
                   or "/hostsidetests/" in p
                   or "/cts/" in p
                   or "/vts/" in p
               )
 
-          fixed = 0
           for bp_rel, line_s, mod_name, dep in matches:
               bp = pathlib.Path(bp_rel)
               if not bp.exists():
@@ -1462,9 +1701,84 @@ jobs:
               )
               set -e
               if [ "${healed:-0}" -gt 0 ]; then
-                echo ">>> [SOONG AUTO-HEAL] Patched ${healed} undefined module ref(s) on attempt ${attempt}/15; retrying soong_build..."
+                echo ">>> [SOONG AUTO-HEAL] Patched ${healed} safe issue(s) on attempt ${attempt}/20; retrying soong_build..."
               else
-                echo ">>> [SOONG AUTO-HEAL] No safe auto-heal rule matched (exit $rc); stopping."
+                echo ">>> [SOONG FULL-ERROR AUDIT] Unhealed real ROM error hit (exit $rc). Running rapid multi-pass discovery across ALL *.bp files..."
+                rm -rf /tmp/soong_audit_bak /tmp/soong_audit_report.txt
+                mkdir -p /tmp/soong_audit_bak
+                : > /tmp/soong_audit_report.txt
+                for audit_pass in $(seq 1 15); do
+                  set +e
+                  probed=$(python3 - /tmp/soong_try.log /tmp/soong_audit_report.txt /tmp/soong_audit_bak "$audit_pass" <<'PY'
+          import pathlib, re, shutil, sys
+
+          log_p, rep_p, bak_root, pass_no = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
+          log = log_p.read_text(errors="ignore")
+          err_lines = []
+          for line in log.splitlines():
+              s = line.strip()
+              if s.startswith("error:") or "Or did you mean" in s:
+                  err_lines.append(s)
+
+          existing = rep_p.read_text(errors="ignore") if rep_p.exists() else ""
+          new_errs = [e for e in dict.fromkeys(err_lines) if e not in existing]
+          if new_errs:
+              with rep_p.open("a") as f:
+                  f.write(f"\n--- Audit Pass {pass_no} ---\n")
+                  for e in new_errs:
+                      f.write(e + "\n")
+
+          pat = re.compile(r'error:\s+([^\s:]+\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
+          matches = list(dict.fromkeys(pat.findall(log)))
+          bypassed = 0
+          for bp_rel, line_s, mod_name, dep in matches:
+              bp = pathlib.Path(bp_rel)
+              if not bp.exists():
+                  continue
+              bak = bak_root / bp_rel
+              if not bak.exists():
+                  bak.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(bp, bak)
+              txt = bp.read_text(errors="ignore")
+              esc = re.escape(dep)
+              new_txt = re.sub(rf'(?m)^[ \t]*":?{esc}"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', txt)
+              if new_txt == txt:
+                  new_txt = re.sub(rf'":?{esc}"\s*,\s*', '', new_txt)
+                  new_txt = re.sub(rf',\s*":?{esc}"', '', new_txt)
+                  new_txt = re.sub(rf'\[\s*":?{esc}"\s*\]', '[]', new_txt)
+              if new_txt == txt:
+                  new_txt = re.sub(rf'(?m)^[ \t]*[a-zA-Z0-9_]+[ \t]*:[ \t]*":?{esc}"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', new_txt)
+              if new_txt != txt:
+                  bp.write_text(new_txt)
+                  bypassed += 1
+
+          print(str(bypassed))
+          PY
+                  )
+                  set -e
+                  if [ "${probed:-0}" -le 0 ]; then
+                    echo ">>> [SOONG FULL-ERROR AUDIT] Discovery stopped on audit pass ${audit_pass} (no more bypassable undefined-module errors)."
+                    break
+                  fi
+                  echo ">>> [SOONG FULL-ERROR AUDIT] Pass ${audit_pass}/15 temporarily bypassed ${probed} ref(s); probing next mutator pass..."
+                  rm -f /tmp/soong_try.log
+                  set +e
+                  GOMEMLIMIT=30GiB GOGC=80 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing 2>&1 | tee /tmp/soong_try.log
+                  probe_rc=${PIPESTATUS[0]}
+                  set -e
+                  if [ "$probe_rc" -eq 0 ]; then
+                    echo ">>> [SOONG FULL-ERROR AUDIT] Reached end of soong_build cleanly on pass ${audit_pass}! All remaining errors captured."
+                    break
+                  fi
+                  if [ "$probe_rc" -eq 130 ] || [ "$probe_rc" -eq 137 ] || [ "$probe_rc" -eq 143 ]; then
+                    break
+                  fi
+                done
+
+                if [ -d /tmp/soong_audit_bak ]; then
+                  (cd /tmp/soong_audit_bak && find . -type f -exec cp --parents -f {} ~/evox/ \;) 2>/dev/null || true
+                  rm -rf /tmp/soong_audit_bak
+                fi
                 return "$rc"
               fi
             done
@@ -1871,6 +2185,11 @@ jobs:
             echo "build_done=false" >> "$GITHUB_OUTPUT"
             echo ">>> Safe cutoff reached. Continuing to post-build steps..."
           else
+            if [ -s /tmp/soong_audit_report.txt ]; then
+              echo "=== COMPLETE SOONG ERROR AUDIT (ALL REMAINING REAL ROM ERRORS) ==="
+              cat /tmp/soong_audit_report.txt
+              echo "=== END OF SOONG ERROR AUDIT ==="
+            fi
             echo "=== BUILD FAILED (exit $BUILD_STATUS) — EXTRACTED FAILED: BLOCKS ==="
             tr '\r' '\n' < /tmp/build.log 2>/dev/null | grep -n -B 2 -A 35 "^FAILED:" | grep -v "^FAILED: ninja:" | head -n 160 || true
             if [ -s ~/evox/out/siso_output ]; then
@@ -1889,6 +2208,7 @@ jobs:
           name: build-log-${{ github.run_number }}-pass${{ matrix.pass }}
           path: |
             /tmp/build.log
+            /tmp/soong_audit_report.txt
             ~/evox/out/siso_output
           if-no-files-found: ignore
 
