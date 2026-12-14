@@ -720,7 +720,7 @@ jobs:
             local FIFO="$WORK/stream.fifo"
             mkfifo "$FIFO"
             if [ "$KEEP_NEWER" = "1" ]; then
-              zstd -dc "$FIFO" | eatmydata tar --keep-newer-files --no-overwrite-dir -xf - -C "$DEST" 2>/tmp/tar_union.err &
+              zstd -dc "$FIFO" | eatmydata tar --keep-newer-files -xf - -C "$DEST" 2>/tmp/tar_union.err &
             else
               zstd -dc "$FIFO" | eatmydata tar -xf - -C "$DEST" &
             fi
@@ -852,11 +852,14 @@ jobs:
             sleep 60
           done
           if [ "$PEER_READY" -eq 0 ]; then
-            if curl -fsSL "https://github.com/${PEER_REPO}/releases/expanded_assets/${PEER_SNIPER_TAG}" 2>/dev/null | grep -q 'ccache\.tar\.zst\.000'; then
+            curl -fsSL "https://github.com/${PEER_REPO}/releases/expanded_assets/${PEER_SNIPER_TAG}" -o /tmp/peer_assets.html 2>/dev/null || true
+            if grep -q 'ccache\.tar\.zst\.000' /tmp/peer_assets.html 2>/dev/null; then
               echo ">>> [PEER BARRIER] Found uploaded sniper chunks on ${PEER_REPO}@${PEER_SNIPER_TAG} — proceeding with union!"
               PEER_READY=1
             fi
+            rm -f /tmp/peer_assets.html
           fi
+
 
 
 
