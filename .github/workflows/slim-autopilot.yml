@@ -1855,7 +1855,7 @@ jobs:
             CCACHE_RO_MODE=1
             ccache -M "${CCACHE_SIZE_GB}G"
             for opt in disable=false recache=false direct_mode=true compression=true compression_level=${RECOMPRESS_LEVEL} inode_cache=true \
-              read_only=true stats=false stats_log=/tmp/ccache_stats.log \
+              read_only=true stats=true stats_log=/tmp/ccache_stats.log \
               sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale; do
               ccache -o "$opt" || true
             done
