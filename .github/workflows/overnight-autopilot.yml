@@ -617,7 +617,8 @@ jobs:
             local PREFIX="$4"
             local TITLE="$5"
             local NOTES="$6"
-            local EXTRA_JSON="${7:-{}}"
+            local EXTRA_JSON="${7:-}"
+            [ -z "$EXTRA_JSON" ] && EXTRA_JSON="{}"
             local EXTRA_TAR_ARGS="${8:-}"
             local WORK="/tmp/upload_work_${PREFIX//[^a-zA-Z0-9]/_}"
             rm -rf "$WORK" && mkdir -p "$WORK"
@@ -850,6 +851,14 @@ jobs:
             echo ">>> [PEER BARRIER] Waiting for peer (${WAITED_MINS}/${PEER_WAIT_MAX}m elapsed)..."
             sleep 60
           done
+          if [ "$PEER_READY" -eq 0 ]; then
+            if curl -fsSL "https://github.com/${PEER_REPO}/releases/expanded_assets/${PEER_SNIPER_TAG}" 2>/dev/null | grep -q 'ccache\.tar\.zst\.000'; then
+              echo ">>> [PEER BARRIER] Found uploaded sniper chunks on ${PEER_REPO}@${PEER_SNIPER_TAG} — proceeding with union!"
+              PEER_READY=1
+            fi
+          fi
+
+
 
           # Pick partition with maximum free space for union workspace
           ROOT_FREE_GB=$(df -Pm / | awk 'NR==2{print int($4/1024)}')
