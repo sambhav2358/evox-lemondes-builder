@@ -1,0 +1,1995 @@
+name: CCache Sniper (Standalone)
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_vm_score:
+        description: "Min CPU SHA512-16k speed in kB/s (2200000 = S-TIER, 2000000 = A-TIER+, 0 = any)"
+        type: choice
+        default: "2000000"
+        options:
+          - "2200000"
+          - "2000000"
+          - "1850000"
+          - "0"
+      auto_reroll_slow_vm:
+        description: "Auto-skip slow VMs to roll faster silicon (up to 167 tries)"
+        type: boolean
+        default: true
+      heavy_first:
+        description: "Run checked heavy libraries FIRST (uncheck to run uncached rest first)"
+        type: boolean
+        default: true
+      sweep_remaining_uncached:
+        description: "Also sweep remaining uncached .o files (uncheck to upload right after checked heavy libs)"
+        type: boolean
+        default: true
+      rest_sweep_order:
+        description: "Sweep order for remaining uncached objects"
+        type: choice
+        default: start
+        options:
+          - start
+          - middle
+          - reverse
+      priority_order:
+        description: "Comma-separated priority order for checked heavy libs (first = compiled first)"
+        type: string
+        default: "cronet,webrtc,skia,icu,frameworks_av,art,boringssl,protobuf,tensorflow,llvm_clang,media_codecs,pdfium_v8,gpu_graphics,chromium_misc"
+      heavy_phase_max_pct:
+        description: "Max % of compile time for checked heavy libs when sweeping rest too (100 = finish all checked)"
+        type: choice
+        default: "100"
+        options:
+          - "100"
+          - "75"
+          - "60"
+          - "50"
+      ccache_size_gb:
+        description: "Max CCache size in GB"
+        type: choice
+        default: "55"
+        options:
+          - "55"
+          - "50"
+          - "45"
+      upload_mode:
+        description: "Upload target: update_main_store (latest ccache-store) or autopilot_sniper_slot (Stage 2 union)"
+        type: choice
+        default: update_main_store
+        options:
+          - update_main_store
+          - autopilot_sniper_slot
+      upload_compression:
+        description: "Cache compression before upload: l7_fast (max compile time) or l15_compact (recompress -X 15)"
+        type: choice
+        default: l7_fast
+        options:
+          - l7_fast
+          - l15_compact
+      lib_cronet:
+        description: "[HEAVY] Force-recache cronet (external/cronet)"
+        type: boolean
+        default: true
+      lib_webrtc:
+        description: "[HEAVY] Force-recache webrtc (external/webrtc)"
+        type: boolean
+        default: true
+      lib_skia:
+        description: "[HEAVY] Force-recache skia (external/skia)"
+        type: boolean
+        default: false
+      lib_icu:
+        description: "[HEAVY] Force-recache icu (/icu/)"
+        type: boolean
+        default: false
+      lib_frameworks_av:
+        description: "[HEAVY] Force-recache frameworks_av (frameworks/av)"
+        type: boolean
+        default: false
+      lib_art:
+        description: "[HEAVY] Force-recache art (/art/)"
+        type: boolean
+        default: false
+      lib_boringssl:
+        description: "[HEAVY] Force-recache boringssl (external/boringssl)"
+        type: boolean
+        default: false
+      lib_protobuf:
+        description: "[HEAVY] Force-recache protobuf (external/protobuf)"
+        type: boolean
+        default: false
+      lib_tensorflow:
+        description: "[HEAVY] Force-recache tensorflow & tflite"
+        type: boolean
+        default: false
+      lib_llvm_clang:
+        description: "[HEAVY] Force-recache llvm & clang"
+        type: boolean
+        default: false
+      lib_media_codecs:
+        description: "[HEAVY] Force-recache media_codecs (ffmpeg, libvpx, libaom, dav1d)"
+        type: boolean
+        default: false
+      lib_pdfium_v8:
+        description: "[HEAVY] Force-recache pdfium & v8"
+        type: boolean
+        default: false
+      lib_gpu_graphics:
+        description: "[HEAVY] Force-recache gpu_graphics (mesa, spirv, vulkan, swiftshader, angle)"
+        type: boolean
+        default: false
+      lib_chromium_misc:
+        description: "[HEAVY] Force-recache chromium_misc (chromium, webview, libchrome, harfbuzz, libcxx)"
+        type: boolean
+        default: false
+      custom_patterns:
+        description: "[HEAVY] Optional extra comma-separated path keywords to force-recache (e.g. libyuv,abseil)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  PRIMARY_REPO: "sambhav-2358/evox-lemonades-builder"
+  SECONDARY_REPO: "sambhav2358/evox-lemondes-builder"
+  RECOMPRESS_LEVEL: "15"
+  MAX_PASS: "167"
+  STATE_TAG: "sniper-state"
+  OUTPUT_MODE: "fastboot"
+  USE_D8: "true"
+
+jobs:
+  snipe:
+    name: sniper (${{ matrix.pass }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        pass: [
+          1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+          21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+          41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+          61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+          81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+          101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+          121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+          141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160,
+          161, 162, 163, 164, 165, 166, 167
+        ]
+
+    steps:
+      - name: 1. Preflight Guard, Config Validation & 15s VM Speed Probe
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.AUTOPILOT_PAT || secrets.GITHUB_TOKEN }}
+          HAS_PAT: ${{ secrets.AUTOPILOT_PAT != '' }}
+          AUTO_REROLL: ${{ inputs.auto_reroll_slow_vm == true && 'true' || 'false' }}
+          REQ_SCORE: ${{ inputs.min_vm_score || '2000000' }}
+          HEAVY_FIRST: ${{ inputs.heavy_first == true && 'true' || 'false' }}
+          SWEEP_REST: ${{ inputs.sweep_remaining_uncached == true && 'true' || 'false' }}
+          REST_ORDER: ${{ inputs.rest_sweep_order || 'start' }}
+          PRIORITY_ORDER: ${{ inputs.priority_order }}
+          HEAVY_MAX_PCT: ${{ inputs.heavy_phase_max_pct || '100' }}
+          CCACHE_SIZE_GB: ${{ inputs.ccache_size_gb || '55' }}
+          UPLOAD_MODE: ${{ inputs.upload_mode || 'update_main_store' }}
+          UPLOAD_COMP: ${{ inputs.upload_compression || 'l7_fast' }}
+          LIB_CRONET: ${{ inputs.lib_cronet == true && 'true' || 'false' }}
+          LIB_WEBRTC: ${{ inputs.lib_webrtc == true && 'true' || 'false' }}
+          LIB_SKIA: ${{ inputs.lib_skia == true && 'true' || 'false' }}
+          LIB_ICU: ${{ inputs.lib_icu == true && 'true' || 'false' }}
+          LIB_FRAMEWORKS_AV: ${{ inputs.lib_frameworks_av == true && 'true' || 'false' }}
+          LIB_ART: ${{ inputs.lib_art == true && 'true' || 'false' }}
+          LIB_BORINGSSL: ${{ inputs.lib_boringssl == true && 'true' || 'false' }}
+          LIB_PROTOBUF: ${{ inputs.lib_protobuf == true && 'true' || 'false' }}
+          LIB_TENSORFLOW: ${{ inputs.lib_tensorflow == true && 'true' || 'false' }}
+          LIB_LLVM_CLANG: ${{ inputs.lib_llvm_clang == true && 'true' || 'false' }}
+          LIB_MEDIA_CODECS: ${{ inputs.lib_media_codecs == true && 'true' || 'false' }}
+          LIB_PDFIUM_V8: ${{ inputs.lib_pdfium_v8 == true && 'true' || 'false' }}
+          LIB_GPU_GRAPHICS: ${{ inputs.lib_gpu_graphics == true && 'true' || 'false' }}
+          LIB_CHROMIUM_MISC: ${{ inputs.lib_chromium_misc == true && 'true' || 'false' }}
+          CUSTOM_PATTERNS: ${{ inputs.custom_patterns }}
+          CUR_PASS: ${{ matrix.pass }}
+          RUN_ID: ${{ github.run_id }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -eo pipefail
+          echo "job_start_ts=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+          if [ "$CUR_PASS" -eq 1 ] && [ "$HAS_PAT" != "true" ]; then
+            echo "::error::Missing repository secret AUTOPILOT_PAT! Add a PAT (repo + workflow scopes) in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          # Fail fast on Pass 1 if literally nothing was selected to snipe
+          if [ "$CUR_PASS" -eq 1 ] && [ "$SWEEP_REST" != "true" ] && [ -z "$(printf '%s' "$CUSTOM_PATTERNS" | tr -d ' ,')" ]; then
+            ANY_HEAVY=0
+            for v in "$LIB_CRONET" "$LIB_WEBRTC" "$LIB_SKIA" "$LIB_ICU" "$LIB_FRAMEWORKS_AV" \
+                     "$LIB_ART" "$LIB_BORINGSSL" "$LIB_PROTOBUF" "$LIB_TENSORFLOW" "$LIB_LLVM_CLANG" \
+                     "$LIB_MEDIA_CODECS" "$LIB_PDFIUM_V8" "$LIB_GPU_GRAPHICS" "$LIB_CHROMIUM_MISC"; do
+              [ "$v" = "true" ] && ANY_HEAVY=1
+            done
+            if [ "$ANY_HEAVY" -eq 0 ]; then
+              echo "::error::Nothing selected! Check at least one heavy library, enter custom_patterns, or enable sweep_remaining_uncached."
+              exit 1
+            fi
+          fi
+
+          # Stop remaining 167 matrix passes if an earlier pass already finished
+          STATE_ASSETS=$(gh release view "$STATE_TAG" -R "$REPO_SLUG" --json assets -q '.assets[].name' 2>/dev/null || true)
+          if echo "$STATE_ASSETS" | grep -qx "run-done-${RUN_ID}.flag"; then
+            echo ">>> Sniper already completed in an earlier pass of run ${RUN_ID}! Cancelling remaining passes..."
+            gh api -X POST "repos/${REPO_SLUG}/actions/runs/${RUN_ID}/cancel" >/dev/null 2>&1 || true
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$REPO_SLUG" = "$PRIMARY_REPO" ]; then
+            MY_SLOT="start"
+          elif [ "$REPO_SLUG" = "$SECONDARY_REPO" ]; then
+            MY_SLOT="middle"
+          else
+            MY_SLOT="start"
+          fi
+
+          SESSION_ID=$(TZ=Asia/Kolkata date -d '12 hours ago' +%Y%m%d)
+          RUN_STAMP=$(TZ=Asia/Kolkata date +%Y%m%d-%H%M)
+
+          CPU_MODEL=$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')
+          CORES=$(nproc)
+          STEAL=$(vmstat 1 2 | awk 'NR==2{for(i=1;i<=NF;i++) if($i=="st") c=i} END{print (c?$c:0)}')
+          SCORE=$(openssl speed -elapsed -multi "$CORES" -seconds 2 sha512 2>/dev/null \
+            | awk '/^[[:space:]]*(sha512|evp)[[:space:]]/{gsub(/[^0-9.]/, "", $NF); print int($NF); exit}')
+          SCORE=${SCORE:-0}
+          STEAL=${STEAL:-0}
+
+          echo ">>> [VM PROBE] Pass ${CUR_PASS}/${MAX_PASS} | Slot: ${MY_SLOT} | Session: ${SESSION_ID} | CPU: $CPU_MODEL | Cores: $CORES | Steal: ${STEAL}% | SHA512-16k: ${SCORE} kB/s | Required: >=${REQ_SCORE} kB/s"
+
+          if [ "$REQ_SCORE" -gt 0 ] && { [ "$STEAL" -ge 10 ] || { [ "$SCORE" -gt 0 ] && [ "$SCORE" -lt "$REQ_SCORE" ]; }; }; then
+            echo ">>> [VM GRADE] [SKIP] Below threshold (<${REQ_SCORE} kB/s or high steal)!"
+            if [ "$AUTO_REROLL" = "true" ] && [ "$CUR_PASS" -lt "$MAX_PASS" ]; then
+              echo ">>> [VM AUTO-REROLL] Waiting 10s for host rotation, then rolling Pass $((CUR_PASS + 1))/${MAX_PASS}..."
+              sleep 10
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo ">>> Final pass or auto-reroll disabled — continuing on this VM."
+          elif [ "$SCORE" -ge 2200000 ]; then
+            echo ">>> [VM GRADE] [S-TIER] Fast silicon (>=2.2M kB/s) — KEEP THIS RUNNER!"
+          elif [ "$SCORE" -ge 2000000 ]; then
+            echo ">>> [VM GRADE] [A-TIER] Healthy fast runner (>=2.0M kB/s) — KEEP!"
+          else
+            echo ">>> [VM GRADE] Acceptable runner — KEEP!"
+          fi
+
+          {
+            echo "MY_SLOT=${MY_SLOT}"
+            echo "SESSION_ID=${SESSION_ID}"
+            echo "RUN_STAMP=${RUN_STAMP}"
+            echo "HEAVY_FIRST=${HEAVY_FIRST}"
+            echo "SWEEP_REST=${SWEEP_REST}"
+            echo "REST_ORDER=${REST_ORDER}"
+            echo "HEAVY_MAX_PCT=${HEAVY_MAX_PCT}"
+            echo "CCACHE_SIZE_GB=${CCACHE_SIZE_GB}"
+            echo "UPLOAD_MODE=${UPLOAD_MODE}"
+            echo "UPLOAD_COMP=${UPLOAD_COMP}"
+            echo "LIB_CRONET=${LIB_CRONET}"
+            echo "LIB_WEBRTC=${LIB_WEBRTC}"
+            echo "LIB_SKIA=${LIB_SKIA}"
+            echo "LIB_ICU=${LIB_ICU}"
+            echo "LIB_FRAMEWORKS_AV=${LIB_FRAMEWORKS_AV}"
+            echo "LIB_ART=${LIB_ART}"
+            echo "LIB_BORINGSSL=${LIB_BORINGSSL}"
+            echo "LIB_PROTOBUF=${LIB_PROTOBUF}"
+            echo "LIB_TENSORFLOW=${LIB_TENSORFLOW}"
+            echo "LIB_LLVM_CLANG=${LIB_LLVM_CLANG}"
+            echo "LIB_MEDIA_CODECS=${LIB_MEDIA_CODECS}"
+            echo "LIB_PDFIUM_V8=${LIB_PDFIUM_V8}"
+            echo "LIB_GPU_GRAPHICS=${LIB_GPU_GRAPHICS}"
+            echo "LIB_CHROMIUM_MISC=${LIB_CHROMIUM_MISC}"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "PRIORITY_ORDER<<EOF_PRIO"
+            printf '%s\n' "$PRIORITY_ORDER"
+            echo "EOF_PRIO"
+            echo "CUSTOM_PATTERNS<<EOF_CUST"
+            printf '%s\n' "$CUSTOM_PATTERNS"
+            echo "EOF_CUST"
+          } >> "$GITHUB_ENV"
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: 2. Checkout Builder Repo
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: 3. Deep Safe Cleanup, 36GB zstd ZRAM, Scanner Build, Streaming I/O Helpers & Self-Tests
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -e
+          sudo systemctl stop docker docker.socket containerd mysql postgresql mongod redis-server nginx apache2 2>/dev/null || true
+
+          for d in \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/* /usr/local/share/boost /usr/local/share/chromium \
+            /usr/share/swift /usr/local/share/swift /usr/local/share/codeql \
+            /usr/local/julia* /var/lib/docker /var/lib/containerd /opt/az \
+            /usr/share/miniconda /usr/local/share/powershell /usr/local/aws* \
+            /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/lib/jvm \
+            /opt/google /opt/microsoft /opt/pipx /opt/mssql-tools* \
+            /usr/lib/firefox /usr/lib/mono /usr/share/gradle* /usr/share/apache-maven* \
+            /usr/share/ant /usr/share/kotlinc /usr/share/sbt /usr/share/ri \
+            /usr/local/lib/node_modules /usr/local/go /usr/local/graalvm* \
+            /usr/local/share/chromedriver* /usr/local/share/edge_driver \
+            /usr/local/share/gecko_driver /usr/local/share/phantomjs* \
+            /usr/share/mysql /var/lib/mysql /usr/lib/postgresql /var/lib/postgresql \
+            /var/lib/mongodb /usr/share/rust* /usr/src/linux-headers-* /usr/lib/firmware \
+            /home/runner/.rustup /home/runner/.cargo /root/.rustup /root/.cargo; do
+            (sudo rm -rf "$d" 2>/dev/null || true) &
+          done
+          wait
+
+          for f in /etc/apt/sources.list.d/*; do
+            [ -f "$f" ] || continue
+            if ! grep -qi "ubuntu\.com" "$f" 2>/dev/null; then
+              sudo rm -f "$f"
+            fi
+          done
+
+          APT_PKGS="btrfs-progs ccache eatmydata bc bison build-essential curl flex \
+            g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick jq \
+            lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev \
+            liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils libzstd-dev lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev python3-mako zstd ca-certificates"
+          if ! command -v gh >/dev/null 2>&1; then
+            APT_PKGS="gh $APT_PKGS"
+          fi
+
+          APT_OK=0
+          for i in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=5 update \
+              && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing $APT_PKGS; then
+              APT_OK=1
+              break
+            fi
+            echo ">>> apt-get attempt $i failed; retrying in 10s..."
+            sleep 10
+          done
+          if [ "$APT_OK" -ne 1 ]; then
+            echo ">>> ERROR: apt-get install failed after 3 attempts."
+            exit 1
+          fi
+
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* \
+            /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/lintian/* \
+            /root/.cache/* /home/runner/.cache/* 2>/dev/null || true
+          sudo find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name 'locale.alias' -exec rm -rf {} + 2>/dev/null || true
+          sudo find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' \) -delete 2>/dev/null || true
+          sudo journalctl --vacuum-size=1M 2>/dev/null || true
+          gh --version
+          ccache --version | head -n 1
+
+          ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+          if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+            sudo tune2fs -m 1 "$ROOT_DEV" 2>/dev/null || true
+          fi
+          MNT_DEV=$(findmnt -n -o SOURCE /mnt 2>/dev/null || true)
+          if [ -n "$MNT_DEV" ] && [ -b "$MNT_DEV" ] && [ "$MNT_DEV" != "$ROOT_DEV" ]; then
+            sudo tune2fs -m 0 "$MNT_DEV" 2>/dev/null || true
+          fi
+
+          if ! sudo modprobe zram 2>/dev/null; then
+            for i in 1 2 3; do
+              if sudo apt-get -o Acquire::Retries=5 update \
+                && sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends "linux-modules-extra-$(uname -r)"; then
+                break
+              fi
+              sleep 10
+            done
+            sudo apt-get clean
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo modprobe zram
+          fi
+          ZDEV=$(sudo zramctl --find --algorithm zstd --size 36G || sudo zramctl --find --algorithm zstd --size 32G)
+          sudo mkswap "$ZDEV"
+          sudo swapon -p 100 "$ZDEV"
+
+          if swapon --show=NAME --noheadings 2>/dev/null | grep -q zram; then
+            for sf in $(swapon --show=NAME,TYPE --noheadings 2>/dev/null | awk '$2=="file"{print $1}'); do
+              echo ">>> Removing default disk swapfile: $sf"
+              sudo swapoff "$sf" 2>/dev/null || true
+              sudo rm -f "$sf" 2>/dev/null || true
+            done
+          fi
+
+          echo 7 | sudo tee /sys/kernel/mm/lru_gen/enabled >/dev/null 2>&1 || true
+          sudo sysctl -w \
+            vm.swappiness=180 \
+            vm.watermark_boost_factor=0 \
+            vm.watermark_scale_factor=125 \
+            vm.page-cluster=0 \
+            vm.dirty_ratio=40 \
+            vm.dirty_background_ratio=10 \
+            vm.dirty_expire_centisecs=6000 \
+            2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
+
+          # Multi-threaded C *R depfile scanner (detects already-cached .o paths for uncached rest sweep)
+          cat <<'CEOF' > /tmp/ccache_obj_scanner.c
+          #define _GNU_SOURCE
+          #include <dirent.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include <zstd.h>
+
+          static char **g_paths = NULL;
+          static size_t g_count = 0, g_cap = 0, g_next = 0;
+
+          static inline int is_path_char(unsigned char c) {
+              return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || c == '/' || c == '.' ||
+                     c == '_' || c == '-' || c == '+' || c == '@' || c == ',';
+          }
+
+          static void add_path(const char *p) {
+              if (g_count == g_cap) {
+                  size_t ncap = g_cap ? g_cap * 2 : 65536;
+                  char **np = (char **)realloc(g_paths, ncap * sizeof(char *));
+                  if (!np) return;
+                  g_paths = np;
+                  g_cap = ncap;
+              }
+              char *dup = strdup(p);
+              if (dup) g_paths[g_count++] = dup;
+          }
+
+          static void collect_files(const char *dir) {
+              DIR *d = opendir(dir);
+              if (!d) return;
+              struct dirent *de;
+              char full[4096];
+              while ((de = readdir(d)) != NULL) {
+                  const char *name = de->d_name;
+                  if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+                  if (strcmp(name, "tmp") == 0) continue;
+                  int n = snprintf(full, sizeof(full), "%s/%s", dir, name);
+                  if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+                  struct stat st;
+                  if (lstat(full, &st) != 0) continue;
+                  if (S_ISDIR(st.st_mode)) {
+                      collect_files(full);
+                  } else if (S_ISREG(st.st_mode)) {
+                      size_t len = strlen(name);
+                      if (len > 10 && name[len - 1] == 'R') add_path(full);
+                  }
+              }
+              closedir(d);
+          }
+
+          static void scan_buf(const unsigned char *buf, size_t len, FILE *tfp, char *last_match, size_t *last_len) {
+              const unsigned char *p = buf, *end = buf + len;
+              while (p + 3 <= end) {
+                  const unsigned char *hit = (const unsigned char *)memmem(p, (size_t)(end - p), ".o:", 3);
+                  if (!hit) break;
+                  if (hit + 3 == end || hit[3] == ' ' || hit[3] == '\t' || hit[3] == '\n' || hit[3] == '\r' || hit[3] == '\\') {
+                      const unsigned char *s = hit;
+                      size_t back = 0;
+                      while (s > buf && back < 512 && is_path_char(s[-1])) {
+                          s--;
+                          back++;
+                      }
+                      const unsigned char *q = (const unsigned char *)memmem(s, (size_t)(hit - s), "out/", 4);
+                      if (q != NULL && ((size_t)(q - s) <= 8 || (q > s && q[-1] == '/'))) {
+                          size_t mlen = (size_t)((hit + 2) - q);
+                          if (mlen >= 7 && mlen < 512 && (*last_len != mlen || memcmp(last_match, q, mlen) != 0)) {
+                              memcpy(last_match, q, mlen);
+                              last_match[mlen] = '\0';
+                              *last_len = mlen;
+                              fwrite(q, 1, mlen, tfp);
+                              fputc('\n', tfp);
+                          }
+                      }
+                  }
+                  p = hit + 3;
+              }
+          }
+
+          static void *worker(void *arg) {
+              int tid = *(int *)arg;
+              char outpath[256];
+              snprintf(outpath, sizeof(outpath), "/tmp/ccache_scan_t%d.txt", tid);
+              FILE *tfp = fopen(outpath, "w");
+              if (!tfp) return NULL;
+              setvbuf(tfp, NULL, _IOFBF, 1 << 16);
+
+              const size_t IN_SZ = 65536, OUT_SZ = 65536, OVERLAP = 1024;
+              unsigned char *inbuf = (unsigned char *)malloc(IN_SZ);
+              unsigned char *outbuf = (unsigned char *)malloc(OUT_SZ + OVERLAP);
+              ZSTD_DCtx *dctx = ZSTD_createDCtx();
+              if (!inbuf || !outbuf || !dctx) {
+                  fclose(tfp);
+                  free(inbuf);
+                  free(outbuf);
+                  if (dctx) ZSTD_freeDCtx(dctx);
+                  return NULL;
+              }
+
+              static const unsigned char zmagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
+              char last_match[520];
+              for (;;) {
+                  size_t idx = __sync_fetch_and_add(&g_next, 1);
+                  if (idx >= g_count) break;
+                  int fd = open(g_paths[idx], O_RDONLY | O_NOATIME);
+                  if (fd < 0 && errno == EPERM) fd = open(g_paths[idx], O_RDONLY);
+                  if (fd < 0) continue;
+
+                  size_t last_len = 0;
+                  ssize_t n = read(fd, inbuf, IN_SZ);
+                  if (n <= 8) {
+                      close(fd);
+                      continue;
+                  }
+                  size_t search_lim = (size_t)n < 4096 ? (size_t)n : 4096;
+                  const unsigned char *m = (const unsigned char *)memmem(inbuf + 4, search_lim - 4, zmagic, 4);
+                  size_t carry = 0;
+                  if (m != NULL) {
+                      ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+                      size_t off = (size_t)(m - inbuf);
+                      int done = 0, any_out = 0;
+                      while (!done) {
+                          ZSTD_inBuffer in = {inbuf + off, (size_t)n - off, 0};
+                          while (in.pos < in.size) {
+                              size_t prev_in = in.pos;
+                              ZSTD_outBuffer out = {outbuf, OUT_SZ + OVERLAP, carry};
+                              size_t prev_out = out.pos;
+                              size_t ret = ZSTD_decompressStream(dctx, &out, &in);
+                              if (ZSTD_isError(ret)) {
+                                  if (!any_out && off + 4 < search_lim) {
+                                      const unsigned char *m2 = (const unsigned char *)memmem(inbuf + off + 1, search_lim - (off + 1), zmagic, 4);
+                                      if (m2 != NULL) {
+                                          ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+                                          off = (size_t)(m2 - inbuf);
+                                          in.src = inbuf + off;
+                                          in.size = (size_t)n - off;
+                                          in.pos = 0;
+                                          continue;
+                                      }
+                                  }
+                                  done = 1;
+                                  break;
+                              }
+                              if (out.pos > carry) {
+                                  any_out = 1;
+                                  scan_buf(outbuf, out.pos, tfp, last_match, &last_len);
+                                  size_t keep = out.pos > OVERLAP ? OVERLAP : out.pos;
+                                  memmove(outbuf, outbuf + out.pos - keep, keep);
+                                  carry = keep;
+                              }
+                              if (ret == 0 || (in.pos == prev_in && out.pos == prev_out)) {
+                                  done = 1;
+                                  break;
+                              }
+                          }
+                          if (done) break;
+                          off = 0;
+                          n = read(fd, inbuf, IN_SZ);
+                          if (n <= 0) break;
+                      }
+                  } else {
+                      while (n > 0) {
+                          memcpy(outbuf + carry, inbuf, (size_t)n);
+                          size_t total = carry + (size_t)n;
+                          scan_buf(outbuf, total, tfp, last_match, &last_len);
+                          size_t keep = total > OVERLAP ? OVERLAP : total;
+                          memmove(outbuf, outbuf + total - keep, keep);
+                          carry = keep;
+                          n = read(fd, inbuf, IN_SZ);
+                      }
+                  }
+                  close(fd);
+              }
+              fclose(tfp);
+              ZSTD_freeDCtx(dctx);
+              free(inbuf);
+              free(outbuf);
+              return NULL;
+          }
+
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              int nthreads = (argc >= 3) ? atoi(argv[2]) : 4;
+              if (nthreads < 1) nthreads = 1;
+              if (nthreads > 16) nthreads = 16;
+              collect_files(argv[1]);
+              fprintf(stderr, ">>> [SCANNER] Discovered %zu *R files across %s (%d threads)\n", g_count, argv[1], nthreads);
+              if (g_count == 0) return 0;
+              pthread_t tids[16];
+              int ids[16];
+              for (int i = 0; i < nthreads; i++) {
+                  ids[i] = i;
+                  pthread_create(&tids[i], NULL, worker, &ids[i]);
+              }
+              for (int i = 0; i < nthreads; i++) {
+                  pthread_join(tids[i], NULL);
+              }
+              return 0;
+          }
+          CEOF
+          sudo gcc -O3 -Wall -pthread /tmp/ccache_obj_scanner.c -lzstd -o /usr/local/bin/ccache_obj_scanner
+          rm -f /tmp/ccache_obj_scanner.c
+
+          # Self-Test: Verify ccache recache, -X 15 & *R scanner
+          SELF_ROOT="/tmp/ci_selftest"
+          rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt
+          mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/out/selftest"
+          ccache -d "$SELF_ROOT/.ccache" -M 55G
+          for opt in read_only=false disable=false recache=false stats=true \
+            compression=true compression_level=7 direct_mode=true inode_cache=true \
+            sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale; do
+            ccache -d "$SELF_ROOT/.ccache" -o "$opt"
+          done
+          printf 'int probe(void) { return 42; }\n' > "$SELF_ROOT/probe.c"
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          ccache -d "$SELF_ROOT/.ccache" -o recache=true
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          ccache -d "$SELF_ROOT/.ccache" -o recache=false
+          ccache -d "$SELF_ROOT/.ccache" -X 15
+          /usr/local/bin/ccache_obj_scanner "$SELF_ROOT/.ccache" 2
+          if ! grep -qx 'out/selftest/probe.o' /tmp/ccache_scan_t*.txt 2>/dev/null; then
+            echo ">>> ERROR: *R scanner / recache self-test failed!"
+            exit 1
+          fi
+          rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt
+          echo ">>> [SELF-TEST] CCache 55G + recache + -X 15 + *R scanner PASSED!"
+
+          # Streaming 1.8GB SHA256-verified chunk uploader & FIFO downloader
+          cat <<'FILTEREOF' > /tmp/upload_chunk_filter.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          PART_FILE="$1"
+          SUFFIX="${PART_FILE##*part}"
+          CHUNK_NAME="${UPLOAD_PREFIX}.${SUFFIX}"
+          CHUNK_PATH="${UPLOAD_WORK}/${CHUNK_NAME}"
+          cat > "$CHUNK_PATH"
+          SHA=$(sha256sum "$CHUNK_PATH" | awk '{print $1}')
+          SIZE=$(stat -c%s "$CHUNK_PATH")
+          echo ">>> [STREAM-UP] Uploading ${CHUNK_NAME} ($((SIZE / 1048576)) MB) to ${UPLOAD_TAG}..." >&2
+          OK=0
+          for TRY in 1 2 3 4; do
+            if gh release upload "$UPLOAD_TAG" "$CHUNK_PATH" -R "$UPLOAD_REPO" --clobber >/dev/null; then
+              OK=1
+              break
+            fi
+            echo ">>> [STREAM-UP] Retry ${TRY}/4 for ${CHUNK_NAME}..." >&2
+            sleep $((TRY * 8))
+          done
+          rm -f "$CHUNK_PATH"
+          if [ "$OK" -ne 1 ]; then
+            echo ">>> [STREAM-UP] ERROR: Failed to upload ${CHUNK_NAME} after 4 attempts!" >&2
+            exit 1
+          fi
+          printf "%s %s %s\n" "$CHUNK_NAME" "$SHA" "$SIZE" >> "${UPLOAD_WORK}/parts.list"
+          FILTEREOF
+          chmod +x /tmp/upload_chunk_filter.sh
+
+          cat <<'IOEOF' > /tmp/cache_io.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          stream_upload_tar() {
+            local PARENT_DIR="$1"
+            local ITEM_NAME="$2"
+            local TAG="$3"
+            local PREFIX="$4"
+            local TITLE="$5"
+            local NOTES="$6"
+            local EXTRA_JSON="${7:-}"
+            [ -z "$EXTRA_JSON" ] && EXTRA_JSON="{}"
+            local EXTRA_TAR_ARGS="${8:-}"
+            local WORK="/tmp/upload_work_${PREFIX//[^a-zA-Z0-9]/_}"
+            rm -rf "$WORK" && mkdir -p "$WORK"
+
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+            sleep 3
+            local CREATE_OK=0
+            for i in 1 2 3; do
+              if gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" --notes "$NOTES"; then
+                CREATE_OK=1
+                break
+              fi
+              sleep 8
+            done
+            [ "$CREATE_OK" -eq 1 ] || return 1
+
+            export UPLOAD_WORK="$WORK"
+            export UPLOAD_TAG="$TAG"
+            export UPLOAD_PREFIX="$PREFIX"
+            export UPLOAD_REPO="$GITHUB_REPOSITORY"
+
+            # shellcheck disable=SC2086
+            tar $EXTRA_TAR_ARGS -C "$PARENT_DIR" -cf - "$ITEM_NAME" \
+              | zstd -T0 -1 --no-progress \
+              | split -b 1800m -d -a 3 --filter='/tmp/upload_chunk_filter.sh "$FILE"' - "${WORK}/part"
+
+            python3 - "$WORK/parts.list" "$WORK/READY.json" "$EXTRA_JSON" <<'PYEOF'
+          import json, sys, time
+          parts = []
+          with open(sys.argv[1]) as f:
+              for line in f:
+                  name, sha, size = line.strip().split()
+                  parts.append({"name": name, "sha256": sha, "size": int(size)})
+          parts.sort(key=lambda x: x["name"])
+          extra = json.loads(sys.argv[3])
+          doc = {"status": "ready", "timestamp": int(time.time()), "parts": parts, **extra}
+          with open(sys.argv[2], "w") as f:
+              json.dump(doc, f, indent=2)
+          PYEOF
+
+            local READY_OK=0
+            for i in 1 2 3 4; do
+              if gh release upload "$TAG" "$WORK/READY.json" -R "$GITHUB_REPOSITORY" --clobber; then
+                READY_OK=1
+                break
+              fi
+              sleep $((i * 5))
+            done
+            rm -rf "$WORK"
+            [ "$READY_OK" -eq 1 ] || return 1
+            echo ">>> [STREAM-UP] Atomic upload + READY.json complete for ${GITHUB_REPOSITORY}@${TAG}!"
+          }
+
+          stream_download_tar() {
+            local REPO="$1"
+            local TAG="$2"
+            local DEST="$3"
+            local PREFIX_RE="${4:-ccache\.tar\.zst\.}"
+            local WORK="/tmp/dl_work_${TAG//[^a-zA-Z0-9]/_}_$$"
+            rm -rf "$WORK" && mkdir -p "$WORK" "$DEST"
+
+            local READY_URL="https://github.com/${REPO}/releases/download/${TAG}/READY.json"
+            local DL_TSV="$WORK/dl.tsv"
+            : > "$DL_TSV"
+
+            if curl -fsSL --retry 3 --retry-delay 3 "$READY_URL" -o "$WORK/READY.json" 2>/dev/null \
+              && jq -e '.status == "ready" and (.parts | length > 0)' "$WORK/READY.json" >/dev/null 2>&1; then
+              python3 - "$WORK/READY.json" "$REPO" "$TAG" "$DL_TSV" <<'PYEOF'
+          import json, sys
+          doc = json.load(open(sys.argv[1]))
+          repo, tag = sys.argv[2], sys.argv[3]
+          with open(sys.argv[4], "w") as out:
+              for p in sorted(doc["parts"], key=lambda x: x["name"]):
+                  url = f"https://github.com/{repo}/releases/download/{tag}/{p['name']}"
+                  out.write(f"{p['name']}\t{url}\t{p.get('sha256', '')}\n")
+          PYEOF
+            else
+              echo ">>> [STREAM-DL] No READY.json on ${REPO}@${TAG}; scanning expanded assets..."
+              curl -fsSL --retry 4 --retry-delay 5 "https://github.com/${REPO}/releases/expanded_assets/${TAG}" \
+                | grep -oE "/${REPO}/releases/download/${TAG}/${PREFIX_RE}[^\"'<> ]+" \
+                | sort -u \
+                | awk '{n=$0; sub(/^.*\//,"",n); print n "\thttps://github.com" $0 "\t"}' > "$DL_TSV" || true
+            fi
+
+            if [ ! -s "$DL_TSV" ]; then
+              echo ">>> [STREAM-DL] ERROR: No matching assets found in ${REPO}@${TAG}!"
+              rm -rf "$WORK"
+              return 1
+            fi
+
+            local COUNT
+            COUNT=$(wc -l < "$DL_TSV")
+            echo ">>> [STREAM-DL] Streaming ${COUNT} chunk(s) from ${REPO}@${TAG} -> ${DEST}..."
+
+            local FIFO="$WORK/stream.fifo"
+            mkfifo "$FIFO"
+            zstd -dc "$FIFO" | eatmydata tar -xf - -C "$DEST" &
+            local TAR_PID=$!
+
+            {
+              local IDX=0
+              while IFS=$'\t' read -r NAME URL EXPECTED_SHA; do
+                [ -z "$URL" ] && continue
+                IDX=$((IDX + 1))
+                local TMP_CHUNK="$WORK/$NAME"
+                local OK=0
+                for TRY in 1 2 3 4 5; do
+                  if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o "$TMP_CHUNK" "$URL"; then
+                    if [ -n "$EXPECTED_SHA" ]; then
+                      local GOT_SHA
+                      GOT_SHA=$(sha256sum "$TMP_CHUNK" | awk '{print $1}')
+                      if [ "$GOT_SHA" = "$EXPECTED_SHA" ]; then
+                        OK=1
+                        break
+                      fi
+                      echo ">>> [STREAM-DL] SHA256 mismatch on ${NAME} (try ${TRY}/5)..." >&2
+                    else
+                      OK=1
+                      break
+                    fi
+                  fi
+                  sleep $((TRY * 5))
+                done
+                if [ "$OK" -ne 1 ]; then
+                  echo ">>> [STREAM-DL] ERROR: Failed verified download of ${NAME}" >&2
+                  exit 1
+                fi
+                echo ">>> [STREAM-DL] Verified & piped chunk ${IDX}/${COUNT}: ${NAME}" >&2
+                cat "$TMP_CHUNK"
+                rm -f "$TMP_CHUNK"
+              done < "$DL_TSV"
+            } > "$FIFO"
+
+            wait "$TAR_PID"
+            rm -rf "$WORK"
+            echo ">>> [STREAM-DL] Completed verified extraction of ${REPO}@${TAG}!"
+          }
+
+          find_latest_local_ccache_tag() {
+            local REPO="$1"
+            local OWN_PREFIX="$2"
+            gh api "repos/${REPO}/releases?per_page=100" | python3 -c '
+          import json, sys
+          pfx = sys.argv[1]
+          rels = [
+              (r.get("published_at") or r.get("created_at") or "", r["tag_name"])
+              for r in json.load(sys.stdin)
+              if r.get("tag_name","").startswith(pfx)
+              and not r.get("draft")
+              and any(a.get("name","").startswith("ccache.tar.zst.") for a in r.get("assets",[]))
+          ]
+          rels.sort(reverse=True)
+          print(rels[0][1] if rels else "")
+          ' "$OWN_PREFIX"
+          }
+
+          find_latest_public_ccache_tag() {
+            local REPO="$1"
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/${REPO}/releases" \
+              | grep -oE "/${REPO}/releases/tag/ccache-store[^\"'<> ]+" \
+              | head -n 1 | awk -F/ '{print $NF}' || true
+          }
+          IOEOF
+          chmod +x /tmp/cache_io.sh
+
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name "Builder"
+          git config --global user.email "builder@example.com"
+          git config --global lfs.concurrenttransfers 8
+          df -h / /mnt 2>/dev/null || df -h /
+
+      - name: 4. Mount Btrfs + Repo Sync + frameworks/av Guard + Streamed Baseline Cache & Graph
+        id: sync
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOPILOT_PAT }}
+          REPO_SLUG: ${{ github.repository }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -eo pipefail
+          source /tmp/cache_io.sh
+
+          sudo truncate -s 250G /btrfs_build.img
+          sudo mkfs.btrfs -q /btrfs_build.img
+          mkdir -p ~/evox
+          sudo mount -o loop,compress-force=zstd:3,relatime,commit=120,ssd,space_cache=v2 /btrfs_build.img ~/evox \
+            || sudo mount -o loop,compress-force=zstd:3,relatime /btrfs_build.img ~/evox
+          sudo chown -R "$USER:$USER" ~/evox
+
+          mkdir -p ~/evox/.ccache
+          rm -rf /tmp/cache_present /tmp/tree_revs.txt
+
+          # Background streaming baseline CCache download overlapped with repo sync
+          (
+            set -eo pipefail
+            source /tmp/cache_io.sh
+            OWN_PFX=$([ "$REPO_SLUG" = "$PRIMARY_REPO" ] && echo "ccache-store" || echo "ccache-store-self-")
+            LOCAL_TAG=$(find_latest_local_ccache_tag "$REPO_SLUG" "$OWN_PFX")
+            if [ -n "$LOCAL_TAG" ]; then
+              echo ">>> [BG-CACHE] Streaming baseline cache: ${REPO_SLUG}@${LOCAL_TAG}..."
+              stream_download_tar "$REPO_SLUG" "$LOCAL_TAG" "$HOME/evox" 'ccache\.tar\.zst\.'
+              touch /tmp/cache_present
+            elif [ "$REPO_SLUG" != "$PRIMARY_REPO" ]; then
+              SEED_TAG=$(find_latest_public_ccache_tag "$PRIMARY_REPO")
+              if [ -n "$SEED_TAG" ]; then
+                echo ">>> [BG-CACHE] Seeding baseline cache from ${PRIMARY_REPO}@${SEED_TAG}..."
+                stream_download_tar "$PRIMARY_REPO" "$SEED_TAG" "$HOME/evox" 'ccache\.tar\.zst\.'
+                touch /tmp/cache_present
+              fi
+            else
+              echo ">>> [BG-CACHE] No prior ccache release found; starting fresh."
+            fi
+          ) > /tmp/ccache_dl.log 2>&1 &
+          CCACHE_DL_PID=$!
+
+          cd ~/evox
+          eatmydata repo init -u https://github.com/Evolution-X/manifest -b cnb -g default,-darwin,-mips --git-lfs --depth=1
+          mkdir -p .repo/local_manifests
+          cp "$GITHUB_WORKSPACE/lemonades.xml" .repo/local_manifests/lemonades.xml
+
+          record_batch_revs() {
+            python3 - "$1" <<'PY' >> /tmp/tree_revs.txt
+          import pathlib, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor
+          paths = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+          hexchars = set("0123456789abcdefABCDEF")
+          def get_rev(p):
+              try:
+                  txt = (pathlib.Path(p) / ".git" / "HEAD").read_text(errors="ignore").strip()
+                  if len(txt) == 40 and all(c in hexchars for c in txt):
+                      return f"{p} {txt}"
+              except Exception:
+                  pass
+              try:
+                  out = subprocess.check_output(["git", "-C", p, "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                  return f"{p} {out}"
+              except Exception:
+                  return f"{p} UNKNOWN"
+          with ThreadPoolExecutor(max_workers=16) as ex:
+              for line in ex.map(get_rev, paths):
+                  print(line)
+          PY
+          }
+
+          repo manifest -o /tmp/resolved.xml
+          python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
+          eatmydata xargs -a /tmp/batch1.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
+          record_batch_revs /tmp/batch1.txt
+          find .repo -name "*.pack" -delete
+          eatmydata xargs -a /tmp/batch2.txt repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
+          record_batch_revs /tmp/batch2.txt
+          find .repo -name "*.pack" -delete
+
+          set +e
+          wait $CCACHE_DL_PID
+          DL_RC=$?
+          set -e
+          cat /tmp/ccache_dl.log || true
+          if [ "$DL_RC" -ne 0 ]; then
+            echo ">>> ERROR: Background baseline cache download failed (exit $DL_RC)."
+            exit "$DL_RC"
+          fi
+
+          # frameworks/av QPR2 Guard
+          if [ -d frameworks/av ]; then
+            AV_HAS_MR=$(grep -rn '"android\.media\.mediarecorder-aconfig-java"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            AV_HAS_REL=$(grep -rn '"android\.media\.reliability-aconfig-java"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            AV_HAS_C2V2=$(grep -rn '"libcodec2-aidl-V2-defaults"' frameworks/av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+            if [ -z "$AV_HAS_MR" ] || [ -z "$AV_HAS_REL" ] || [ -z "$AV_HAS_C2V2" ]; then
+              echo ">>> [FRAMEWORKS_AV GUARD] Checking LineageOS/android_frameworks_av (lineage-24.2)..."
+              rm -rf /tmp/los_frameworks_av
+              if git clone --depth=1 -b lineage-24.2 https://github.com/LineageOS/android_frameworks_av /tmp/los_frameworks_av 2>/dev/null; then
+                LOS_MR=$(grep -rn '"android\.media\.mediarecorder-aconfig-java"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                LOS_REL=$(grep -rn '"android\.media\.reliability-aconfig-java"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                LOS_C2V2=$(grep -rn '"libcodec2-aidl-V2-defaults"' /tmp/los_frameworks_av/ --include='*.bp' 2>/dev/null | head -n 1 || true)
+                if [ -n "$LOS_MR" ] || [ -n "$LOS_REL" ] || [ -n "$LOS_C2V2" ]; then
+                  rm -rf frameworks/av
+                  mv /tmp/los_frameworks_av frameworks/av
+                  NEW_AV_REV=$(git -C frameworks/av rev-parse HEAD 2>/dev/null || echo "UNKNOWN")
+                  grep -v '^frameworks/av ' /tmp/tree_revs.txt > /tmp/tree_revs.tmp || true
+                  mv /tmp/tree_revs.tmp /tmp/tree_revs.txt
+                  echo "frameworks/av ${NEW_AV_REV}" >> /tmp/tree_revs.txt
+                  echo ">>> [FRAMEWORKS_AV GUARD] Swapped to LineageOS/android_frameworks_av@${NEW_AV_REV}!"
+                else
+                  rm -rf /tmp/los_frameworks_av
+                fi
+              fi
+            else
+              echo ">>> [FRAMEWORKS_AV GUARD] Evolution-X/frameworks_av already has QPR2 modules — no swap needed!"
+            fi
+          fi
+
+          MANIFEST_SHA=$( (
+            LC_ALL=C sort -u /tmp/tree_revs.txt
+            echo "OUTPUT_MODE=${OUTPUT_MODE}"
+            echo "USE_D8=${USE_D8}"
+            echo "GRAPH_SCHEMA=v8-cnb-d8-fp-avguard"
+            sha256sum "$GITHUB_WORKSPACE/lemonades.xml"
+          ) | sha256sum | awk '{print $1}' )
+          echo ">>> [MANIFEST SHA] ${MANIFEST_SHA} (from $(wc -l < /tmp/tree_revs.txt) repos)"
+
+          # Opportunistically reuse a manifest-matched soong-graph to save ~58 minutes!
+          GRAPH_VALID="false"
+          GRAPH_TAG=$(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c '
+          import json, sys
+          rels = [
+              (r.get("published_at") or r.get("created_at") or "", r["tag_name"])
+              for r in json.load(sys.stdin)
+              if r.get("tag_name","").startswith("soong-graph-")
+              and not r.get("draft")
+              and any(a.get("name","").startswith("soong-graph.tar.zst") for a in r.get("assets",[]))
+          ]
+          rels.sort(reverse=True)
+          print(rels[0][1] if rels else "")
+          ' 2>/dev/null || true)
+
+          if [ -n "$GRAPH_TAG" ]; then
+            echo ">>> [GRAPH CACHE] Checking ${REPO_SLUG}@${GRAPH_TAG}..."
+            if stream_download_tar "$REPO_SLUG" "$GRAPH_TAG" "$HOME/evox" 'soong-graph\.tar\.zst'; then
+              CACHED_SHA=$(cat ~/evox/out/.ci_manifest_sha 2>/dev/null | tr -d '[:space:]' || true)
+              if [ -n "$CACHED_SHA" ] && [ "$CACHED_SHA" = "$MANIFEST_SHA" ] && ls ~/evox/out/combined-*.ninja >/dev/null 2>&1; then
+                GRAPH_VALID="true"
+                echo ">>> [GRAPH CACHE VALID] Manifest SHA matches — skipping m nothing (~58m saved)!"
+              else
+                echo ">>> [GRAPH CACHE STALE] Cached SHA != Tree SHA — wiping stale out/..."
+                rm -rf ~/evox/out
+                sync
+                sudo fstrim ~/evox 2>/dev/null || true
+              fi
+            fi
+          fi
+
+          echo "graph_restored=${GRAPH_VALID}" >> "$GITHUB_OUTPUT"
+          echo "cache_present=$([ -f /tmp/cache_present ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          ccache -d ~/evox/.ccache -M "${CCACHE_SIZE_GB}G" || true
+          ccache -d ~/evox/.ccache -s || true
+          df -h / ~/evox
+
+      - name: 5. Configure Target & Run Priority CCache Sniper
+        id: snipe
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOPILOT_PAT }}
+          JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
+          GRAPH_RESTORED: ${{ steps.sync.outputs.graph_restored }}
+          CACHE_PRESENT: ${{ steps.sync.outputs.cache_present }}
+          MATRIX_PASS: ${{ matrix.pass }}
+          REPO_SLUG: ${{ github.repository }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -e
+          cd ~/evox
+
+          export BUILD_HOSTNAME=gh-builder
+          export BUILD_USERNAME=android-build
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR="$HOME/evox/.ccache"
+
+          apply_device_flags() {
+            local mk="device/oneplus/lemonades/lineage_lemonades.mk"
+            if ! grep -q "WITH_GMS := true" "$mk"; then
+              sed -i '1i TARGET_BOOT_ANIMATION_RES := 1080\nTARGET_BUILD_APERTURE_CAMERA := false\nWITH_GMS := true' "$mk"
+            fi
+            if ! grep -q "DONT_DEXPREOPT_PREBUILTS" "$mk"; then
+              cat <<'MK' >> "$mk"
+
+          # --- CI Speed & Resource Optimizations ---
+          DONT_DEXPREOPT_PREBUILTS := true
+          WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := true
+          PRODUCT_SYSTEM_SERVER_COMPILER_FILTER := verify
+          PRODUCT_DEX_PREOPT_DEFAULT_COMPILER_FILTER := verify
+          PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true
+          PRODUCT_ART_TARGET_INCLUDE_DEBUG_BUILD := false
+          CUSTOM_LOCALES :=
+          MK
+            fi
+          }
+          apply_device_flags
+
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("build/make/core/product_config.mk")
+          if p.exists():
+              text = p.read_text(errors="ignore")
+              if "CI_STRIP_PACKAGES" not in text:
+                  m = re.search(r"(?m)^[ \t]*(?:\$\(call\s+readonly-product-vars\)|\.KATI_READONLY\s*:?=\s*[^\n]*(?:PRODUCT_PACKAGES|_product_var_list))", text)
+                  if m:
+                      snippet = (
+                          "# --- CI Non-Essential App Strip (before readonly-product-vars) ---\n"
+                          "CI_STRIP_PACKAGES := Aperture Glimpse Twelve Seedvault Updater Etar Recorder LineageRecorder "
+                          "EasterEgg Calculator ExactCalculator CalculatorGoogle CalculatorGooglePrebuilt "
+                          "AndroidAuto AndroidAutoStub AndroidAutoStubPrebuilt PixelTips TipsPrebuilt\n"
+                          "PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))\n"
+                      )
+                      p.write_text(text[:m.start()] + snippet + text[m.start():])
+          PY
+
+          python3 - <<'PY'
+          import pathlib, re
+          for rel in (
+              "build/make/target/product/languages_default.mk",
+              "build/make/target/product/languages_full.mk",
+              "build/make/target/product/locales_full.mk",
+              "build/make/target/product/locales_defaults.mk",
+          ):
+              p = pathlib.Path(rel)
+              if p.exists():
+                  text = p.read_text(errors="ignore")
+                  new_text, n = re.subn(
+                      r"PRODUCT_LOCALES\s*([:+]?=)\s*(?:[^\n\\]*\\\n)*[^\n]*",
+                      lambda m: m.group(0) if "dpi" in m.group(0).lower() else f"PRODUCT_LOCALES {m.group(1)} en_US en_IN",
+                      text,
+                  )
+                  if n:
+                      p.write_text(new_text)
+          PY
+
+          # Verified Oplus Fingerprint HAL Resolver
+          python3 - <<'PY'
+          import pathlib, re, sys
+          fp_modules = []
+          for root in ("hardware/oplus/fingerprint", "hardware/oplus", "hardware/oneplus", "device/oneplus"):
+              rp = pathlib.Path(root)
+              if not rp.exists(): continue
+              for bp in sorted(rp.rglob("Android.bp")):
+                  txt = bp.read_text(errors="ignore")
+                  if "biometrics.fingerprint" not in txt: continue
+                  for m in re.finditer(r'(?ms)\b(cc_binary|cc_prebuilt_binary)\s*\{[^}]*?\bname\s*:\s*"([^"]*biometrics\.fingerprint[^"]*)"', txt):
+                      entry = (m.group(2), str(bp))
+                      if entry not in fp_modules:
+                          fp_modules.append(entry)
+          avail_names = {n for n, _ in fp_modules}
+          preferred = next((c for c in (
+              "android.hardware.biometrics.fingerprint-service.oplus",
+              "android.hardware.biometrics.fingerprint-service.oneplus",
+              "android.hardware.biometrics.fingerprint@2.3-service.oplus",
+          ) if c in avail_names), fp_modules[0][0] if fp_modules else None)
+          if not preferred:
+              print(">>> [FINGERPRINT HAL ERROR] No fingerprint service binary found!")
+              sys.exit(1)
+          print(f">>> [FINGERPRINT HAL RESOLVED] Active target module: {preferred}")
+          dev_root = pathlib.Path("device/oneplus")
+          if dev_root.exists():
+              for mk in sorted(dev_root.rglob("*.mk")):
+                  txt = mk.read_text(errors="ignore")
+                  new_txt = txt
+                  for ref in set(re.findall(r'android\.hardware\.biometrics\.fingerprint[^\s\\]+', txt)):
+                      if ref not in avail_names and ("-service" in ref):
+                          new_txt = new_txt.replace(ref, preferred)
+                  if new_txt != txt:
+                      mk.write_text(new_txt)
+          all_dev_mk = "\n".join(p.read_text(errors="ignore") for p in dev_root.rglob("*.mk")) if dev_root.exists() else ""
+          if preferred not in all_dev_mk:
+              lmk = pathlib.Path("device/oneplus/lemonades/lineage_lemonades.mk")
+              lmk.write_text(lmk.read_text(errors="ignore").rstrip() + f"\n\n# Verified Oplus Fingerprint HAL\nPRODUCT_PACKAGES += {preferred}\n")
+          PY
+
+          if ! grep -rn 'name: "android.hardware.biometrics.face-service.oneplus"' device/ hardware/ vendor/ 2>/dev/null; then
+            grep -rl "android.hardware.biometrics.face-service.oneplus" device/oneplus/ | xargs -r sed -i '/android.hardware.biometrics.face-service.oneplus/d'
+          fi
+
+          # Pre-build *.bp auto-healer (matches overnight-autopilot.yml so ccache hashes stay 100% identical!)
+          python3 - <<'PY'
+          import os, pathlib, re
+          skip_dirs = {".repo", ".git", "out"}
+          all_defined_names, referenced_teams = set(), set()
+          template_file, template_block = None, None
+          for dirpath, dirnames, filenames in os.walk("."):
+              dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+              for fname in filenames:
+                  if not fname.endswith(".bp"): continue
+                  bp = pathlib.Path(dirpath) / fname
+                  raw = bp.read_text(errors="ignore")
+                  if "name:" not in raw and "default_team" not in raw and "trendy_team_" not in raw: continue
+                  clean = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
+                  clean = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean)
+                  for m in re.finditer(r'\bname\s*:\s*"([^"]+)"', clean): all_defined_names.add(m.group(1))
+                  for m in re.finditer(r'\bdefault_team\s*:\s*"([^"]+)"', clean): referenced_teams.add(m.group(1))
+                  for m in re.finditer(r'\bteam\s*:\s*"(trendy_team_[^"]+)"', clean): referenced_teams.add(m.group(1))
+                  if template_block is None and "trendy_team_aaos_framework" in clean:
+                      tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"trendy_team_aaos_framework"[^}]*\}', clean)
+                      if tm: template_file, template_block = bp, tm.group(0)
+                  elif template_block is None and "trendy_team_id" in clean:
+                      tm = re.search(r'(?ms)^[ \t]*team\s*\{[^}]*name\s*:\s*"[^"]+"[^}]*\}', clean)
+                      if tm: template_file, template_block = bp, tm.group(0)
+
+          goldfish_bp = pathlib.Path("device/generic/goldfish/codecs/c2/Android.bp")
+          if goldfish_bp.exists() and "libcodec2-aidl-V2-defaults" not in all_defined_names:
+              gtxt = goldfish_bp.read_text(errors="ignore")
+              if '"libcodec2-aidl-V2-defaults"' in gtxt:
+                  goldfish_bp.write_text(gtxt.replace('"libcodec2-aidl-V2-defaults"', '"libcodec2-aidl-defaults"'))
+
+          cam_bp = pathlib.Path("frameworks/av/services/camera/libcameraservice/Android.bp")
+          if cam_bp.exists() and "camera_package_name_defaults" not in all_defined_names:
+              ctxt = cam_bp.read_text(errors="ignore")
+              if '"camera_package_name_defaults"' in ctxt:
+                  cam_bp.write_text(ctxt.rstrip() + '\n\ncc_defaults {\n    name: "camera_package_name_defaults",\n}\n')
+
+          cts_media_bp = pathlib.Path("cts/hostsidetests/media/Android.bp")
+          if cts_media_bp.exists() and "android.media.reliability-aconfig-java" not in all_defined_names:
+              mtxt = cts_media_bp.read_text(errors="ignore")
+              if '"android.media.reliability-aconfig-java"' in mtxt:
+                  new_mtxt = re.sub(r'(?m)^[ \t]*"android\.media\.reliability-aconfig-java"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', mtxt)
+                  if new_mtxt == mtxt:
+                      new_mtxt = re.sub(r'"android\.media\.reliability-aconfig-java"\s*,\s*', '', new_mtxt)
+                      new_mtxt = re.sub(r',\s*"android\.media\.reliability-aconfig-java"', '', new_mtxt)
+                  if new_mtxt != mtxt:
+                      cts_media_bp.write_text(new_mtxt)
+
+          absl_bp = pathlib.Path("external/abseil-cpp/Android.bp")
+          if absl_bp.exists() and "libabsl" not in all_defined_names:
+              raw_ab = absl_bp.read_text(errors="ignore")
+              clean_ab = re.sub(r'/\*.*?\*/', '', raw_ab, flags=re.S)
+              clean_ab = re.sub(r'(?m)(^|[^:])//[^\n]*', r'\1', clean_ab)
+              blocks, i, n = [], 0, len(clean_ab)
+              while i < n:
+                  m = re.search(r'(?m)^[ \t]*([a-zA-Z0-9_]+)\s*\{', clean_ab[i:])
+                  if not m: break
+                  kind, start, pos, depth, in_str = m.group(1), i + m.start(), i + m.end(), 1, False
+                  while pos < n and depth > 0:
+                      ch = clean_ab[pos]
+                      if ch == '"' and (pos == 0 or clean_ab[pos - 1] != '\\'): in_str = not in_str
+                      elif not in_str:
+                          if ch == '{': depth += 1
+                          elif ch == '}': depth -= 1
+                      pos += 1
+                  body = clean_ab[start:pos]
+                  nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+                  if nm: blocks.append((kind, nm.group(1), body))
+                  i = pos
+              defaults_map = {name: body for kind, name, body in blocks if kind == "cc_defaults"}
+              def merged_body(body):
+                  out = body
+                  dm = re.search(r'\bdefaults\s*:\s*\[([^\]]*)\]', body, flags=re.S)
+                  if dm:
+                      for d in re.findall(r'"([^"]+)"', dm.group(1)):
+                          if d in defaults_map: out += "\n" + defaults_map[d]
+                  return out
+              core_want = [
+                  "absl_base", "absl_strings", "absl_strings_string_view",
+                  "absl_types_optional", "absl_types_span", "absl_types_variant",
+                  "absl_memory", "absl_utility", "absl_algorithm", "absl_algorithm_container",
+                  "absl_numeric_bits", "absl_numeric_int128", "absl_meta_type_traits",
+                  "absl_cleanup", "absl_synchronization", "absl_time", "absl_status",
+                  "absl_status_statusor", "absl_hash", "absl_container_flat_hash_map",
+                  "absl_container_flat_hash_set", "absl_container_inlined_vector",
+                  "absl_container_fixed_array", "absl_functional_any_invocable",
+                  "absl_functional_function_ref", "absl_log_absl_check", "absl_log_absl_log",
+              ]
+              static_map = {name: merged_body(body) for kind, name, body in blocks if kind in ("cc_library_static", "cc_library")}
+              chosen = []
+              apex_line = '    apex_available: ["//apex_available:platform", "//apex_available:anyapex"],'
+              min_sdk_line = '    min_sdk_version: "29",'
+              if "absl_base" in static_map:
+                  base_txt = static_map["absl_base"]
+                  am = re.search(r'\bapex_available\s*:\s*\[[^\]]*\]', base_txt, flags=re.S)
+                  if am: apex_line = "    " + re.sub(r'\s+', ' ', am.group(0)).strip() + ","
+                  mm = re.search(r'\bmin_sdk_version\s*:\s*"([^"]+)"', base_txt)
+                  if mm: min_sdk_line = f'    min_sdk_version: "{mm.group(1)}",'
+              for cname in core_want:
+                  b = static_map.get(cname, "")
+                  if b and re.search(r'\bvendor_available\s*:\s*true\b', b) and re.search(r'\bhost_supported\s*:\s*true\b', b):
+                      chosen.append(cname)
+              if chosen:
+                  libs_str = "\n".join(f'        "{c}",' for c in chosen)
+                  libabsl_block = (
+                      "\n\n// CI_LIBABSL_SHIM_START\ncc_library_static {\n"
+                      '    name: "libabsl",\n    host_supported: true,\n    vendor_available: true,\n'
+                      f"{apex_line}\n{min_sdk_line}\n"
+                      '    export_include_dirs: ["."],\n'
+                      f"    whole_static_libs: [\n{libs_str}\n    ],\n"
+                      f"    export_static_lib_headers: [\n{libs_str}\n    ],\n"
+                      '    visibility: ["//visibility:public"],\n}\n// CI_LIBABSL_SHIM_END\n'
+                  )
+              else:
+                  libabsl_block = (
+                      "\n\n// CI_LIBABSL_SHIM_START\ncc_library_static {\n"
+                      '    name: "libabsl",\n    host_supported: true,\n    vendor_available: true,\n'
+                      f"{apex_line}\n{min_sdk_line}\n"
+                      '    export_include_dirs: ["."],\n    visibility: ["//visibility:public"],\n}\n// CI_LIBABSL_SHIM_END\n'
+                  )
+              absl_bp.write_text(raw_ab.rstrip() + libabsl_block)
+              all_defined_names.add("libabsl")
+
+          missing_teams = sorted(referenced_teams - all_defined_names)
+          if missing_teams:
+              if template_file is not None and template_block is not None:
+                  stubs = [re.sub(r'(name\s*:\s*")[^"]+(")', lambda m, t=t: f'{m.group(1)}{t}{m.group(2)}', template_block, count=1) for t in missing_teams]
+                  template_file.write_text(template_file.read_text(errors="ignore").rstrip() + "\n\n" + "\n\n".join(stubs) + "\n")
+              else:
+                  fb = pathlib.Path("frameworks/av/services/camera/virtualcamera/flags/Android.bp")
+                  if fb.exists():
+                      stubs = [f'team {{\n    name: "{t}",\n    trendy_team_id: "0",\n}}' for t in missing_teams]
+                      fb.write_text(fb.read_text(errors="ignore").rstrip() + "\n\n" + "\n\n".join(stubs) + "\n")
+          PY
+
+          # Soong GOMEMLIMIT + ThinLTO fast-link patches (keep compiler flags identical to Stage 3!)
+          python3 - <<'PY'
+          import pathlib, re, subprocess
+          gofmt = pathlib.Path("prebuilts/go/linux-x86/bin/gofmt")
+          def gofmt_ok(path):
+              return True if not gofmt.exists() else subprocess.run([str(gofmt), "-e", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+          soong_go = pathlib.Path("build/soong/ui/build/soong.go")
+          if soong_go.exists():
+              orig_s = soong_go.read_text(errors="ignore")
+              if '"GOMEMLIMIT"' not in orig_s:
+                  out, patched = [], False
+                  for line in orig_s.splitlines(keepends=True):
+                      out.append(line)
+                      if not patched and line.strip() in ("invocationEnv := make(map[string]string)", "invocationEnv := map[string]string{}"):
+                          indent = line[:len(line) - len(line.lstrip())]
+                          out.append(f'{indent}invocationEnv["GOMEMLIMIT"] = "30GiB"\n')
+                          out.append(f'{indent}invocationEnv["GOGC"] = "80"\n')
+                          patched = True
+                  if patched:
+                      soong_go.write_text("".join(out))
+                      if not gofmt_ok(soong_go): soong_go.write_text(orig_s)
+
+          lto_go = pathlib.Path("build/soong/cc/lto.go")
+          if lto_go.exists():
+              orig = lto_go.read_text(errors="ignore")
+              new_text, n = re.subn(
+                  r'([ \t]*)if\s+[^\n]*ctx\.Config\(\)\.Eng\(\)[^\n]*\{(\s*\n[ \t]*ltoLdFlags\s*=\s*append\(ltoLdFlags,\s*"-Wl,--lto-O0"\))',
+                  r'\1if true { // CI fast-link: --lto-O0\2',
+                  orig,
+                  count=1,
+              )
+              if n:
+                  lto_go.write_text(new_text)
+                  if not gofmt_ok(lto_go): lto_go.write_text(orig)
+          PY
+
+          unset GOMEMLIMIT GOGC
+          export DONT_DEXPREOPT_PREBUILTS=true
+          export WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY=true
+          export SKIP_ABI_CHECKS=true
+          export RUN_ERROR_PRONE=false
+
+          eval "$(python3 - <<'PY'
+          import glob, pathlib, re
+          combined, has_pc, has_use_pc = "", False, False
+          for f in sorted(glob.glob("build/soong/android/*.go")):
+              txt = pathlib.Path(f).read_text(errors="ignore")
+              if "SOONG_PARTIAL_COMPILE" in txt or "partialCompile" in txt or "PartialCompile" in txt:
+                  combined += "\n" + txt
+              if "SOONG_PARTIAL_COMPILE" in txt: has_pc = True
+              if "SOONG_USE_PARTIAL_COMPILE" in txt: has_use_pc = True
+          if not has_pc:
+              raise SystemExit(0)
+          verified = [t for t in ("use_d8", "disable_stub_validation", "disable_api_lint", "skip_api_checks") if re.search(rf'case\s+[^\n]*"{t}"|"{t}"\s*:', combined)]
+          val = ",".join(verified) if verified else ("true" if re.search(r'case\s+[^\n]*"true"|==\s*"true"', combined) else "")
+          if val:
+              if has_use_pc: print('export SOONG_USE_PARTIAL_COMPILE=true')
+              print(f'export SOONG_PARTIAL_COMPILE="{val}"')
+          PY
+          )"
+
+          source build/envsetup.sh
+          breakfast lemonades || lunch lineage_lemonades-cp2a-userdebug || lunch lineage_lemonades-bp4a-userdebug || lunch lineage_lemonades-bp2a-userdebug
+          apply_device_flags
+
+          export BUILD_HOSTNAME=gh-builder
+          export BUILD_USERNAME=android-build
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR="$HOME/evox/.ccache"
+          unset CCACHE_MAXSIZE CCACHE_NODIRECT CCACHE_DIRECT CCACHE_READONLY CCACHE_DISABLE CCACHE_SLOPPINESS CCACHE_RECACHE
+          export CCACHE_MAXSIZE="${CCACHE_SIZE_GB}G"
+          export CCACHE_DIRECT=true
+          export CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale
+
+          rm -rf .repo
+          sync
+          sudo fstrim -v ~/evox || true
+
+          SKIP_SOONG_GRAPH="0"
+          if [ "$GRAPH_RESTORED" = "true" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
+            SKIP_SOONG_GRAPH="1"
+            echo ">>> [GRAPH CACHE HIT] Reusing manifest-matched Ninja graph!"
+          else
+            ROOT_FREE_GB=$(df -Pm / | awk 'NR==2{print int($4/1024)}')
+            SWAP2_GB=24
+            if [ "${ROOT_FREE_GB:-0}" -lt 28 ]; then
+              SWAP2_GB=$(( ${ROOT_FREE_GB:-0} - 4 ))
+            fi
+            if [ "$SWAP2_GB" -ge 8 ]; then
+              sudo fallocate -l "${SWAP2_GB}G" /swapfile2
+              sudo chmod 600 /swapfile2
+              sudo mkswap /swapfile2
+              sudo swapon -p 10 /swapfile2
+              echo ">>> Created ${SWAP2_GB}G /swapfile2 safety net for m nothing (Phys Disk Free: $(df -h / | awk 'NR==2{print $4}'))"
+            fi
+          fi
+
+          ccache -M "${CCACHE_SIZE_GB}G"
+          for opt in disable=false recache=false direct_mode=true compression=true compression_level=7 inode_cache=true \
+            read_only=false stats=true stats_log= \
+            sloppiness=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale; do
+            ccache -o "$opt" || true
+          done
+          ccache -z || true
+          export JAVA_TOOL_OPTIONS="-Xmx4g"
+
+          if [ "$UPLOAD_COMP" = "l15_compact" ]; then
+            POST_RESERVE_MINS=65
+          else
+            POST_RESERVE_MINS=35
+          fi
+
+          NOW_TS=$(date +%s)
+          ELAPSED_SETUP_MINS=$(( (NOW_TS - ${JOB_START_TS:-$NOW_TS} + 59) / 60 ))
+          COMPILE_MINS=$(( 360 - ELAPSED_SETUP_MINS - POST_RESERVE_MINS ))
+          if [ "$COMPILE_MINS" -lt 120 ]; then
+            COMPILE_MINS=120
+          fi
+          MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
+          echo ">>> Dynamic Timer: Pass=${MATRIX_PASS}/${MAX_PASS} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | HeavyFirst=${HEAVY_FIRST} | SweepRest=${SWEEP_REST} | SkipSoong=${SKIP_SOONG_GRAPH}"
+
+          rm -rf /tmp/soong_done /tmp/sniper_early_handoff /tmp/disk_guard_cutoff \
+            /tmp/evo_heavy_grp_*.txt /tmp/evo_heavy_manifest.tsv /tmp/evo_rest_objs.txt /tmp/evo_objs_raw.txt \
+            /tmp/evo_hchunk_* /tmp/evo_rchunk_* /tmp/ninja_inputs.err /tmp/already_cached_objs.txt \
+            /tmp/ccache_scan_t*.txt /tmp/soong_try.log
+          START_TS=$(date +%s)
+
+          cat <<'EOF' > /tmp/run_sniper.sh
+          #!/usr/bin/env bash
+          set -eo pipefail
+          shopt -s nullglob
+
+          cleanup_recache() {
+            ccache -d "$HOME/evox/.ccache" -o recache=false 2>/dev/null || true
+          }
+          trap 'cleanup_recache; exit 143' TERM INT
+          trap 'cleanup_recache' EXIT
+
+          cd ~/evox
+          JOBS=$(nproc)
+
+          run_soong_nothing() {
+            local attempt rc healed
+            for attempt in $(seq 1 20); do
+              rm -f /tmp/soong_try.log
+              set +e
+              GOMEMLIMIT=30GiB GOGC=80 ./build/soong/soong_ui.bash --make-mode --skip-soong-tests nothing 2>&1 | tee /tmp/soong_try.log
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" -eq 0 ]; then set -e; return 0; fi
+              if [ "$rc" -eq 130 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 143 ]; then set -e; return "$rc"; fi
+              healed=$(python3 - /tmp/soong_try.log <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(errors="ignore")
+          fixed = 0
+          absl_bp = pathlib.Path("external/abseil-cpp/Android.bp")
+          if absl_bp.exists() and ('"libabsl"' in log or "external/abseil-cpp/Android.bp" in log):
+              atxt = absl_bp.read_text(errors="ignore")
+              if "// CI_LIBABSL_SHIM_START" in atxt and "whole_static_libs" in atxt:
+                  minimal = (
+                      '// CI_LIBABSL_SHIM_START\ncc_library_static {\n    name: "libabsl",\n'
+                      '    host_supported: true,\n    vendor_available: true,\n    export_include_dirs: ["."],\n'
+                      '    visibility: ["//visibility:public"],\n}\n// CI_LIBABSL_SHIM_END'
+                  )
+                  new_atxt = re.sub(r'// CI_LIBABSL_SHIM_START.*?// CI_LIBABSL_SHIM_END', minimal, atxt, flags=re.S)
+                  if new_atxt != atxt:
+                      absl_bp.write_text(new_atxt); fixed += 1
+          pat = re.compile(r'error:\s+([^\s:]+\.bp):(\d+):\d+:\s+"([^"]+)"[^\n]*depends on undefined module\s+"([^"]+)"')
+          matches = list(dict.fromkeys(pat.findall(log)))
+          def is_safe_non_rom(bp_rel: str) -> bool:
+              p = "/" + bp_rel.lstrip("./")
+              return p.startswith(("/cts/", "/vts/", "/gts/", "/mts/", "/device/generic/", "/development/", "/platform_testing/")) or any(x in p for x in ("/tests/", "/test/", "/hostsidetests/", "/cts/", "/vts/"))
+          for bp_rel, line_s, mod_name, dep in matches:
+              bp = pathlib.Path(bp_rel)
+              if not bp.exists(): continue
+              txt = bp.read_text(errors="ignore")
+              new_txt = txt
+              if is_safe_non_rom(bp_rel):
+                  esc = re.escape(dep)
+                  new_txt = re.sub(rf'(?m)^[ \t]*":?{esc}"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', new_txt)
+                  if new_txt == txt:
+                      new_txt = re.sub(rf'":?{esc}"\s*,\s*', '', new_txt)
+                      new_txt = re.sub(rf',\s*":?{esc}"', '', new_txt)
+                      new_txt = re.sub(rf'\[\s*":?{esc}"\s*\]', '[]', new_txt)
+                  if new_txt == txt:
+                      new_txt = re.sub(rf'(?m)^[ \t]*[a-zA-Z0-9_]+[ \t]*:[ \t]*":?{esc}"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', new_txt)
+                  if new_txt != txt:
+                      bp.write_text(new_txt); fixed += 1
+              elif dep.endswith(("-defaults", "_defaults")) and f'name: "{dep}"' not in txt:
+                  lines = txt.splitlines()
+                  idx = max(0, int(line_s) - 1)
+                  hdr = "\n".join(lines[max(0, idx - 3):min(len(lines), idx + 2)])
+                  kind = "java_defaults" if re.search(r'\b(java_|android_)', hdr) else "cc_defaults"
+                  bp.write_text(txt.rstrip() + f'\n\n{kind} {{\n    name: "{dep}",\n}}\n'); fixed += 1
+              elif dep.startswith("trendy_team_") and f'name: "{dep}"' not in txt:
+                  bp.write_text(txt.rstrip() + f'\n\nteam {{\n    name: "{dep}",\n    trendy_team_id: "0",\n}}\n'); fixed += 1
+          print(str(fixed))
+          PY
+              )
+              set -e
+              if [ "${healed:-0}" -gt 0 ]; then
+                echo ">>> [SOONG AUTO-HEAL] Patched ${healed} safe issue(s) on attempt ${attempt}/20; retrying..."
+              else
+                return "$rc"
+              fi
+            done
+            return "$rc"
+          }
+
+          if [ "$SKIP_SOONG_GRAPH" = "1" ] && ls out/combined-*.ninja >/dev/null 2>&1; then
+            echo ">>> [SNIPER] Using manifest-matched Ninja graph!"
+            touch /tmp/soong_done
+          else
+            echo ">>> [SNIPER] Generating Ninja graph via 'm nothing'..."
+            run_soong_nothing
+            touch /tmp/soong_done
+          fi
+
+          COMBINED_NINJA=$(ls -t out/combined-*.ninja 2>/dev/null | head -n 1 || true)
+          NINJA_BIN="prebuilts/build-tools/linux-x86/bin/ninja"
+          NINJA_FLAGS=""
+          RAW_OBJ_COUNT=0
+          if [ -n "$COMBINED_NINJA" ] && [ -x "$NINJA_BIN" ]; then
+            set +e
+            "$NINJA_BIN" -o usesphonyoutputs=yes -f "$COMBINED_NINJA" -t inputs -i "droid" 2>/tmp/ninja_inputs.err \
+              | sed -E "s/^['\"]//; s/['\"]$//" | grep -E '^out/[^[:space:]]+\.o$' | awk '!seen[$0]++' > /tmp/evo_objs_raw.txt
+            RAW_OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
+            if [ "$RAW_OBJ_COUNT" -ge 1000 ]; then
+              NINJA_FLAGS="-o usesphonyoutputs=yes"
+            else
+              "$NINJA_BIN" -f "$COMBINED_NINJA" -t inputs -i "droid" 2>>/tmp/ninja_inputs.err \
+                | sed -E "s/^['\"]//; s/['\"]$//" | grep -E '^out/[^[:space:]]+\.o$' | awk '!seen[$0]++' > /tmp/evo_objs_raw.txt
+              RAW_OBJ_COUNT=$(wc -l < /tmp/evo_objs_raw.txt 2>/dev/null || echo 0)
+            fi
+            set -e
+          fi
+
+          if [ "$RAW_OBJ_COUNT" -lt 1000 ]; then
+            echo ">>> [SNIPER ERROR] Ninja graph extraction returned <1000 objects (${RAW_OBJ_COUNT})!"
+            cat /tmp/ninja_inputs.err 2>/dev/null | tail -n 30 || true
+            exit 1
+          fi
+
+          # Scan existing .ccache ONLY if sweeping remaining uncached objects (checked heavy libs ALWAYS force-recache!)
+          if [ "$SWEEP_REST" = "true" ] && [ "$CACHE_PRESENT" = "true" ] && [ -x /usr/local/bin/ccache_obj_scanner ]; then
+            rm -f /tmp/ccache_scan_t*.txt /tmp/already_cached_objs.txt
+            /usr/local/bin/ccache_obj_scanner "$HOME/evox/.ccache" "$JOBS" || true
+            if ls /tmp/ccache_scan_t*.txt >/dev/null 2>&1; then
+              LC_ALL=C sort -u /tmp/ccache_scan_t*.txt > /tmp/already_cached_objs.txt || true
+              rm -f /tmp/ccache_scan_t*.txt
+            fi
+          fi
+
+          # Build strictly ordered per-library heavy queues (force-recache even if already in cache!) + optional uncached rest queue
+          python3 - <<'PY'
+          import os, pathlib
+
+          raw = [l.strip() for l in open("/tmp/evo_objs_raw.txt") if l.strip()]
+          cp = pathlib.Path("/tmp/already_cached_objs.txt")
+          cached = {l.strip() for l in cp.open(errors="ignore") if l.strip()} if cp.exists() else set()
+
+          lib_defs = [
+              ("cronet",        ("cronet",)),
+              ("webrtc",        ("webrtc",)),
+              ("skia",          ("skia",)),
+              ("icu",           ("/icu/",)),
+              ("frameworks_av", ("frameworks/av",)),
+              ("art",           ("/art/",)),
+              ("boringssl",     ("boringssl",)),
+              ("protobuf",      ("protobuf",)),
+              ("tensorflow",    ("tensorflow", "tflite")),
+              ("llvm_clang",    ("llvm", "clang")),
+              ("media_codecs",  ("ffmpeg", "libvpx", "libaom", "dav1d")),
+              ("pdfium_v8",     ("pdfium", "/v8/")),
+              ("gpu_graphics",  ("mesa", "spirv", "vulkan", "swiftshader", "angle")),
+              ("chromium_misc", ("chromium", "webview", "libchrome", "harfbuzz", "libcxx")),
+          ]
+          lib_map = dict(lib_defs)
+          aliases = {
+              "frameworks/av": "frameworks_av", "av": "frameworks_av",
+              "tflite": "tensorflow", "llvm": "llvm_clang", "clang": "llvm_clang",
+              "ffmpeg": "media_codecs", "libvpx": "media_codecs", "libaom": "media_codecs", "dav1d": "media_codecs",
+              "pdfium": "pdfium_v8", "v8": "pdfium_v8",
+              "mesa": "gpu_graphics", "spirv": "gpu_graphics", "vulkan": "gpu_graphics", "swiftshader": "gpu_graphics", "angle": "gpu_graphics",
+              "chromium": "chromium_misc", "webview": "chromium_misc", "libchrome": "chromium_misc", "harfbuzz": "chromium_misc", "libcxx": "chromium_misc",
+          }
+
+          selected = set()
+          for name, _ in lib_defs:
+              if os.environ.get(f"LIB_{name.upper()}", "false").lower() == "true":
+                  selected.add(name)
+
+          custom_raw = [p.strip().lower() for p in os.environ.get("CUSTOM_PATTERNS", "").replace("\n", ",").split(",") if p.strip()]
+          if custom_raw:
+              lib_map["custom"] = tuple(custom_raw)
+              selected.add("custom")
+
+          # Resolve strict execution order from priority_order input
+          prio_tokens = [t.strip().lower() for t in os.environ.get("PRIORITY_ORDER", "").replace("\n", ",").split(",") if t.strip()]
+          ordered_groups = []
+          for tok in prio_tokens:
+              norm = aliases.get(tok, aliases.get(tok.replace("/", "_").replace("-", "_"), tok.replace("/", "_").replace("-", "_")))
+              if norm in selected and norm not in ordered_groups:
+                  ordered_groups.append(norm)
+          for name, _ in lib_defs:
+              if name in selected and name not in ordered_groups:
+                  ordered_groups.append(name)
+          if "custom" in selected and "custom" not in ordered_groups:
+              ordered_groups.append("custom")
+
+          group_buckets = {g: [] for g in ordered_groups}
+          rest_uncached = []
+          sweep_rest = os.environ.get("SWEEP_REST", "true").lower() == "true"
+
+          for o in raw:
+              lo = o.lower()
+              matched_grp = None
+              for g in ordered_groups:
+                  if any(k in lo for k in lib_map[g]):
+                      matched_grp = g
+                      break
+              if matched_grp is not None:
+                  # ALWAYS added even if already in cache (will be force-recached with recache=true!)
+                  group_buckets[matched_grp].append(o)
+              elif sweep_rest and o not in cached:
+                  rest_uncached.append(o)
+
+          manifest_lines = []
+          total_heavy = 0
+          summary_parts = []
+          for idx, g in enumerate(ordered_groups):
+              objs = sorted(group_buckets[g])
+              if not objs:
+                  summary_parts.append(f"{g}:0")
+                  continue
+              gpath = f"/tmp/evo_heavy_grp_{idx:02d}_{g}.txt"
+              open(gpath, "w").write("\n".join(objs) + "\n")
+              manifest_lines.append(f"{g}\t{gpath}\t{len(objs)}")
+              total_heavy += len(objs)
+              summary_parts.append(f"{g}:{len(objs)}")
+
+          open("/tmp/evo_heavy_manifest.tsv", "w").write(("\n".join(manifest_lines) + "\n") if manifest_lines else "")
+
+          rest_order = os.environ.get("REST_ORDER", "start").lower()
+          if rest_order == "middle":
+              mid = len(rest_uncached) // 2
+              my_rest = rest_uncached[mid:] + rest_uncached[:mid]
+          elif rest_order == "reverse":
+              my_rest = list(reversed(rest_uncached))
+          else:
+              my_rest = rest_uncached
+
+          open("/tmp/evo_rest_objs.txt", "w").write(("\n".join(my_rest) + "\n") if my_rest else "")
+          print(f">>> [SNIPER PLAN] Graph={len(raw)} | ScannedCached={len(cached)} | HeavyForceRecache={total_heavy} | UncachedRest={len(my_rest)} ({rest_order})")
+          print(f">>> [STRICT PRIORITY ORDER] {', '.join(summary_parts) if summary_parts else 'NONE'}")
+          PY
+
+          mkdir -p out/soong/.temp
+          export TMPDIR="$PWD/out/soong/.temp"
+
+          purge_objs_if_tight() {
+            local FREE_MB
+            FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+            if [ "${FREE_MB:-99999}" -lt 10000 ]; then
+              echo ">>> [SNIPER DISK GUARD] Free=${FREE_MB}MB <10GB — purging already-cached target .o intermediates..."
+              find out/soong/.intermediates -type f -path '*android_arm*' -name '*.o' -delete 2>/dev/null || true
+              sync
+              sudo fstrim ~/evox 2>/dev/null || true
+            fi
+          }
+
+          run_heavy_phase() {
+            local PHASE_CAP_SEC="$1"
+            if [ ! -s /tmp/evo_heavy_manifest.tsv ]; then
+              echo ">>> [HEAVY PHASE] No heavy libraries matched — skipping."
+              return 0
+            fi
+            local TOTAL_GRPS
+            TOTAL_GRPS=$(wc -l < /tmp/evo_heavy_manifest.tsv)
+            echo ">>> [HEAVY PHASE] Force-Recaching ${TOTAL_GRPS} library group(s) in strict priority order (recache=true, phase cap=$((PHASE_CAP_SEC / 60))m)..."
+            ccache -d "$HOME/evox/.ccache" -o recache=true
+            ccache -d "$HOME/evox/.ccache" -p | grep -E 'recache|compression_level|max_size' || true
+
+            local GIDX=0
+            local HIT_PHASE_CAP=0
+            while IFS=$'\t' read -r GNAME GFILE GCNT; do
+              [ -z "$GFILE" ] && continue
+              GIDX=$((GIDX + 1))
+              echo ">>> [HEAVY RECACHE: ${GNAME}] Starting group ${GIDX}/${TOTAL_GRPS} (${GCNT} objs, replacing any existing cache entries)..."
+              rm -f /tmp/evo_hchunk_*
+              split -C 1000K -d -a 3 "$GFILE" /tmp/evo_hchunk_
+              local HCHUNKS=(/tmp/evo_hchunk_*)
+              local HTOTAL=${#HCHUNKS[@]}
+              local HIDX=0
+              for chunk in "${HCHUNKS[@]}"; do
+                HIDX=$((HIDX + 1))
+                echo ">>> [HEAVY RECACHE: ${GNAME}] Chunk ${HIDX}/${HTOTAL} ($(wc -l < "$chunk") objs)..."
+                set +e
+                xargs -d '\n' -r -s 1100000 -a "$chunk" "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS"
+                CHUNK_RC=$?
+                set -e
+                purge_objs_if_tight
+                echo ">>> [HEAVY RECACHE: ${GNAME}] Chunk ${HIDX}/${HTOTAL} done (rc=${CHUNK_RC} | ccache=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}'))"
+                if [ "$CHUNK_RC" -eq 130 ] || [ "$CHUNK_RC" -eq 137 ] || [ "$CHUNK_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
+                  ccache -d "$HOME/evox/.ccache" -o recache=false
+                  exit 143
+                fi
+                if [ "$PHASE_CAP_SEC" -gt 0 ] && [ $(( $(date +%s) - START_TS )) -ge "$PHASE_CAP_SEC" ]; then
+                  echo ">>> [HEAVY PHASE] Reached heavy_phase_max_pct cap ($((PHASE_CAP_SEC / 60))m) — moving on!"
+                  HIT_PHASE_CAP=1
+                  break
+                fi
+              done
+              rm -f /tmp/evo_hchunk_*
+              if [ "$HIT_PHASE_CAP" -eq 1 ]; then
+                break
+              fi
+              echo ">>> [HEAVY RECACHE: ${GNAME}] COMPLETE! (ccache=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}'))"
+            done < /tmp/evo_heavy_manifest.tsv
+
+            ccache -d "$HOME/evox/.ccache" -o recache=false
+          }
+
+          run_rest_phase() {
+            local PHASE_CAP_SEC="$1"
+            local REST_COUNT
+            REST_COUNT=$(wc -l < /tmp/evo_rest_objs.txt 2>/dev/null || echo 0)
+            if [ "$REST_COUNT" -eq 0 ]; then
+              echo ">>> [REST PHASE] 0 uncached remaining objects — skipping."
+              return 0
+            fi
+            echo ">>> [REST PHASE] Sweeping ${REST_COUNT} uncached objects (order=${REST_ORDER}, recache=false)..."
+            ccache -d "$HOME/evox/.ccache" -o recache=false
+            rm -f /tmp/evo_rchunk_*
+            split -C 1000K -d -a 3 /tmp/evo_rest_objs.txt /tmp/evo_rchunk_
+            local RCHUNKS=(/tmp/evo_rchunk_*)
+            local RTOTAL=${#RCHUNKS[@]}
+            local RIDX=0
+            for chunk in "${RCHUNKS[@]}"; do
+              RIDX=$((RIDX + 1))
+              echo ">>> [UNCACHED SWEEP] Chunk ${RIDX}/${RTOTAL} ($(wc -l < "$chunk") objs)..."
+              set +e
+              xargs -d '\n' -r -s 1100000 -a "$chunk" "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS"
+              CHUNK_RC=$?
+              set -e
+              purge_objs_if_tight
+              echo ">>> [UNCACHED SWEEP] Chunk ${RIDX}/${RTOTAL} done (rc=${CHUNK_RC} | ccache=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}'))"
+              if [ "$CHUNK_RC" -eq 130 ] || [ "$CHUNK_RC" -eq 137 ] || [ "$CHUNK_RC" -eq 143 ] || [ $(( $(date +%s) - START_TS )) -ge "$MIN_CUTOFF_SEC" ]; then
+                exit 143
+              fi
+              if [ "$PHASE_CAP_SEC" -gt 0 ] && [ $(( $(date +%s) - START_TS )) -ge "$PHASE_CAP_SEC" ]; then
+                echo ">>> [REST PHASE] Reached phase time cap ($((PHASE_CAP_SEC / 60))m) — switching to Heavy Phase!"
+                break
+              fi
+            done
+            rm -f /tmp/evo_rchunk_*
+          }
+
+          HAS_HEAVY=0
+          [ -s /tmp/evo_heavy_manifest.tsv ] && HAS_HEAVY=1
+          HAS_REST=0
+          [ "$SWEEP_REST" = "true" ] && [ -s /tmp/evo_rest_objs.txt ] && HAS_REST=1
+
+          if [ "$HEAVY_FIRST" = "true" ]; then
+            if [ "$HAS_HEAVY" -eq 1 ]; then
+              if [ "$HAS_REST" -eq 1 ] && [ "$HEAVY_MAX_PCT" -lt 100 ]; then
+                HEAVY_CAP=$(( (COMPILE_MINS * 60 * HEAVY_MAX_PCT) / 100 ))
+              else
+                HEAVY_CAP=0
+              fi
+              run_heavy_phase "$HEAVY_CAP"
+            fi
+            if [ "$HAS_REST" -eq 1 ]; then
+              run_rest_phase 0
+            fi
+          else
+            if [ "$HAS_REST" -eq 1 ]; then
+              if [ "$HAS_HEAVY" -eq 1 ]; then
+                REST_PCT=$(( 100 - HEAVY_MAX_PCT ))
+                [ "$REST_PCT" -lt 20 ] && REST_PCT=50
+                [ "$REST_PCT" -gt 80 ] && REST_PCT=80
+                REST_CAP=$(( (COMPILE_MINS * 60 * REST_PCT) / 100 ))
+                echo ">>> [SCHEDULE] heavy_first=false with heavy libs selected: allocating ${REST_PCT}% ($((REST_CAP / 60))m) to Rest, remainder to Heavy."
+              else
+                REST_CAP=0
+              fi
+              run_rest_phase "$REST_CAP"
+            fi
+            if [ "$HAS_HEAVY" -eq 1 ]; then
+              run_heavy_phase 0
+            fi
+          fi
+
+          touch /tmp/sniper_early_handoff
+          exit 0
+          EOF
+          chmod +x /tmp/run_sniper.sh
+
+          render_bar() {
+            local cur="${1:-0}" tot="${2:-230000}"
+            if [ "$tot" -le 0 ]; then tot=230000; fi
+            local pct=$(( 10#$cur * 100 / 10#$tot ))
+            [ "$pct" -gt 100 ] && pct=100
+            [ "$pct" -lt 0 ] && pct=0
+            local filled=$(( pct * 20 / 100 ))
+            local empty=$(( 20 - filled )) bar="" i
+            for ((i=0; i<filled; i++)); do bar+="#"; done
+            for ((i=0; i<empty; i++)); do bar+="-"; done
+            printf "[%s] %d%%" "$bar" "$pct"
+          }
+
+          CACHE_PRESENT="$CACHE_PRESENT" COMPILE_MINS="$COMPILE_MINS" START_TS="$START_TS" \
+            MIN_CUTOFF_SEC="$MIN_CUTOFF_SEC" SKIP_SOONG_GRAPH="$SKIP_SOONG_GRAPH" \
+            HEAVY_FIRST="$HEAVY_FIRST" SWEEP_REST="$SWEEP_REST" REST_ORDER="$REST_ORDER" \
+            HEAVY_MAX_PCT="$HEAVY_MAX_PCT" PRIORITY_ORDER="$PRIORITY_ORDER" CUSTOM_PATTERNS="$CUSTOM_PATTERNS" \
+            LIB_CRONET="$LIB_CRONET" LIB_WEBRTC="$LIB_WEBRTC" LIB_SKIA="$LIB_SKIA" LIB_ICU="$LIB_ICU" \
+            LIB_FRAMEWORKS_AV="$LIB_FRAMEWORKS_AV" LIB_ART="$LIB_ART" LIB_BORINGSSL="$LIB_BORINGSSL" \
+            LIB_PROTOBUF="$LIB_PROTOBUF" LIB_TENSORFLOW="$LIB_TENSORFLOW" LIB_LLVM_CLANG="$LIB_LLVM_CLANG" \
+            LIB_MEDIA_CODECS="$LIB_MEDIA_CODECS" LIB_PDFIUM_V8="$LIB_PDFIUM_V8" \
+            LIB_GPU_GRAPHICS="$LIB_GPU_GRAPHICS" LIB_CHROMIUM_MISC="$LIB_CHROMIUM_MISC" \
+            timeout --signal=SIGTERM --kill-after=2m "${COMPILE_MINS}m" bash /tmp/run_sniper.sh > /tmp/build.log 2>&1 &
+          BUILD_PID=$!
+
+          SWAP_REMOVED=$([ -f /swapfile2 ] && echo 0 || echo 1)
+          LAST_TRIM_TS="$START_TS"
+          while kill -0 $BUILD_PID 2>/dev/null; do
+            sleep 60
+            NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]{2,}\]' | tail -n 1 || true)
+            if [ -z "$NINJA_MATCH" ] && [ -f /tmp/soong_done ]; then
+              NINJA_MATCH=$(tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -oE '\[[0-9]+/[0-9]{2,}\]' | tail -n 1 || true)
+            fi
+
+            N_CUR=0; N_TOT=0
+            if [ -n "$NINJA_MATCH" ]; then
+              N_CUR=$(echo "$NINJA_MATCH" | sed -E 's/.*[\[\t ]([0-9]+)\/([0-9]+)\]/\1/')
+              N_TOT=$(echo "$NINJA_MATCH" | sed -E 's/.*[\[\t ]([0-9]+)\/([0-9]+)\]/\2/')
+              [[ "$N_CUR" =~ ^[0-9]+$ ]] || N_CUR=0
+              [[ "$N_TOT" =~ ^[0-9]+$ ]] || N_TOT=0
+            fi
+
+            if [ "$SWAP_REMOVED" -eq 0 ] && ! pgrep -x soong_build >/dev/null && { [ -f /tmp/soong_done ] || [ -n "$NINJA_MATCH" ]; }; then
+              if sudo swapoff /swapfile2 2>/dev/null; then
+                sudo rm -f /swapfile2
+                SWAP_REMOVED=1
+                sync
+                sudo fstrim ~/evox 2>/dev/null || true
+                LAST_TRIM_TS=$(date +%s)
+                echo ">>> /swapfile2 removed! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+              fi
+            fi
+
+            if [ "$SWAP_REMOVED" -eq 1 ]; then
+              CUR_TS=$(date +%s)
+              ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+              if [ "${ROOT_FREE_MB:-99999}" -lt 1500 ]; then
+                echo ">>> [DISK EMERGENCY] Physical disk <1.5GB (${ROOT_FREE_MB}MB). Stopping Sniper cleanly to upload cache!"
+                touch /tmp/disk_guard_cutoff
+                kill -TERM "$BUILD_PID" 2>/dev/null || true
+                break
+              fi
+              if [ "${ROOT_FREE_MB:-99999}" -lt 18000 ] && [ $(( CUR_TS - LAST_TRIM_TS )) -ge 300 ]; then
+                sync
+                sudo fstrim ~/evox 2>/dev/null || true
+                LAST_TRIM_TS="$CUR_TS"
+              fi
+            fi
+
+            PROG_LINE=""
+            if [ -n "$NINJA_MATCH" ] && [ "$N_TOT" -gt 0 ]; then
+              PROG_LINE=" | Chunk $(render_bar "$N_CUR" "$N_TOT") (${N_CUR}/${N_TOT})"
+            else
+              PROG_LINE=" | SNIPER [$(( ( $(date +%s) - START_TS ) / 60 ))m elapsed]"
+            fi
+            echo "=== $(date +%H:%M:%S) | RAM: $(free -h | awk '/Mem:/{print $3"/"$2}') | Swap: $(free -h | awk '/Swap:/{print $3"/"$2}') | Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')${PROG_LINE} ==="
+            tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | grep -E '^>>> \[(SNIPER|STRICT|HEAVY|UNCACHED|REST|SCHEDULE)' | tail -n 1 || true
+            tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 2 || true
+          done
+
+          set +e
+          wait $BUILD_PID
+          BUILD_STATUS=$?
+          set -e
+
+          ELAPSED=$(( $(date +%s) - START_TS ))
+          ccache -d ~/evox/.ccache -o recache=false || true
+          ccache -d ~/evox/.ccache -s || true
+
+          if [ $BUILD_STATUS -eq 0 ] && [ -f /tmp/sniper_early_handoff ]; then
+            echo "stage_ok=true" >> "$GITHUB_OUTPUT"
+            echo ">>> [SNIPER] ALL SELECTED TARGETS FINISHED! Proceeding to upload..."
+          elif [ -f /tmp/disk_guard_cutoff ] || [ $BUILD_STATUS -eq 124 ] || { { [ $BUILD_STATUS -eq 130 ] || [ $BUILD_STATUS -eq 137 ] || [ $BUILD_STATUS -eq 143 ]; } && [ $ELAPSED -ge $MIN_CUTOFF_SEC ]; }; then
+            echo "stage_ok=true" >> "$GITHUB_OUTPUT"
+            echo ">>> [SNIPER] SAFE CUTOFF REACHED! Proceeding to upload updated cache..."
+          else
+            echo "=== SNIPER FAILED (exit $BUILD_STATUS) ==="
+            tail -n 200 /tmp/build.log 2>/dev/null | tr '\r' '\n' | tail -n 60
+            exit "$BUILD_STATUS"
+          fi
+
+      - name: 6. Upload Build Log on Failure
+        if: failure() && steps.check.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sniper-log-${{ github.run_number }}-p${{ matrix.pass }}
+          path: |
+            /tmp/build.log
+            /tmp/soong_try.log
+          if-no-files-found: ignore
+
+      - name: 7. Stream-Upload Updated CCache + READY.json
+        if: steps.check.outputs.skip != 'true' && steps.snipe.outputs.stage_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOPILOT_PAT }}
+          JOB_START_TS: ${{ steps.check.outputs.job_start_ts }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -eo pipefail
+          source /tmp/cache_io.sh
+          sudo swapoff /swapfile2 2>/dev/null || true
+          sudo rm -f /swapfile2
+
+          # Reclaim all Android source/out space first so upload (and optional -X 15) has maximum disk space
+          find ~/evox -mindepth 1 -maxdepth 1 ! -name '.ccache' -exec rm -rf {} +
+          sync
+          sudo fstrim -v ~/evox 2>/dev/null || true
+
+          ccache -d ~/evox/.ccache -o recache=false || true
+          ccache -d ~/evox/.ccache -o read_only=false || true
+          ccache -d ~/evox/.ccache -o disable=false || true
+
+          COMP_LABEL="L7"
+          if [ "$UPLOAD_COMP" = "l15_compact" ]; then
+            ELAPSED_MINS=$(( ($(date +%s) - JOB_START_TS) / 60 ))
+            REMAINING_MINS=$(( 355 - ELAPSED_MINS ))
+            RECOMP_CAP=$(( REMAINING_MINS - 30 ))
+            [ "$RECOMP_CAP" -gt 45 ] && RECOMP_CAP=45
+            if [ "$RECOMP_CAP" -ge 5 ]; then
+              echo ">>> [RECOMPRESS] Running ccache -X ${RECOMPRESS_LEVEL} (cap: ${RECOMP_CAP}m; remaining: ${REMAINING_MINS}m)..."
+              ccache -d ~/evox/.ccache -M 0 || true
+              ccache -d ~/evox/.ccache -o compression_level="${RECOMPRESS_LEVEL}" || true
+              RC=0
+              timeout --signal=INT "${RECOMP_CAP}m" ccache -d ~/evox/.ccache -X "${RECOMPRESS_LEVEL}" || RC=$?
+              echo ">>> [RECOMPRESS] ccache -X ${RECOMPRESS_LEVEL} exited with code ${RC} (124/130 = clean cap)."
+              COMP_LABEL="L${RECOMPRESS_LEVEL}"
+            else
+              echo ">>> [RECOMPRESS] Tight upload window (${REMAINING_MINS}m left) — uploading directly without -X 15."
+            fi
+          fi
+
+          ccache -d ~/evox/.ccache -M "${CCACHE_SIZE_GB}G" || true
+          ccache -d ~/evox/.ccache -c || true
+          ccache -d ~/evox/.ccache -z || true
+          CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
+          ccache -d ~/evox/.ccache -s || true
+
+          if [ "$UPLOAD_MODE" = "autopilot_sniper_slot" ]; then
+            UPLOAD_TAG="autopilot-sniper-${MY_SLOT}-${SESSION_ID}"
+            UPLOAD_TITLE="Autopilot Sniper (${MY_SLOT} / ${SESSION_ID})"
+            UPLOAD_NOTES="Standalone sniper cache (${CCACHE_MB}MB, ${COMP_LABEL}, slot=${MY_SLOT})."
+          else
+            if [ "$REPO_SLUG" = "$PRIMARY_REPO" ]; then
+              UPLOAD_TAG="ccache-store-sniper-${RUN_STAMP}"
+            else
+              UPLOAD_TAG="ccache-store-self-sniper-${RUN_STAMP}"
+            fi
+            UPLOAD_TITLE="CCache Sniper Store ${CCACHE_SIZE_GB}G ${COMP_LABEL} (${RUN_STAMP})"
+            UPLOAD_NOTES="Standalone priority sniper cache (${CCACHE_MB}MB, ${COMP_LABEL})."
+          fi
+
+          stream_upload_tar "$HOME/evox" ".ccache" "$UPLOAD_TAG" "ccache.tar.zst" \
+            "$UPLOAD_TITLE" "$UPLOAD_NOTES" \
+            "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"size_mb\":${CCACHE_MB},\"compression\":\"${COMP_LABEL}\"}"
+
+          # If updating main store, prune older ccache-store* releases ONLY after verified upload succeeded
+          if [ "$UPLOAD_MODE" = "update_main_store" ]; then
+            for t in $(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-store") and r["tag_name"]!=keep))' "$UPLOAD_TAG" 2>/dev/null || true); do
+              gh release delete "$t" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
+            done
+          fi
+
+      - name: 8. Signal Matrix Stop (Cancel Remaining Passes)
+        if: success() && steps.check.outputs.skip != 'true' && steps.snipe.outputs.stage_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOPILOT_PAT }}
+          REPO_SLUG: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -eo pipefail
+          gh release view "$STATE_TAG" -R "$REPO_SLUG" >/dev/null 2>&1 || \
+            gh release create "$STATE_TAG" -R "$REPO_SLUG" --title "Sniper State" --notes "Internal state markers" --prerelease || true
+          FLAG="/tmp/run-done-${RUN_ID}.flag"
+          echo "stage=sniper_standalone stamp=${RUN_STAMP} slot=${MY_SLOT}" > "$FLAG"
+          gh release upload "$STATE_TAG" "$FLAG" -R "$REPO_SLUG" --clobber
+          echo ">>> [SNIPER COMPLETE] Cache uploaded and remaining matrix passes marked done!"
