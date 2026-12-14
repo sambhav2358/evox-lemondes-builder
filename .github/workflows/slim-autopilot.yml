@@ -842,6 +842,7 @@ jobs:
             UNION_TAG="ccache-slim-self-union-${SESSION_ID}"
           fi
 
+          # Strictly waits for atomic READY.json (uploaded LAST after all chunks finish)
           echo ">>> [PEER BARRIER] Waiting up to ${PEER_WAIT_MAX}m for ${PEER_REPO}@${PEER_SNIPER_TAG} (READY.json, schema=${CACHE_SCHEMA})..."
           WAIT_START=$(date +%s)
           PEER_READY=0
@@ -854,20 +855,12 @@ jobs:
             fi
             WAITED_MINS=$(( ($(date +%s) - WAIT_START) / 60 ))
             if [ "$WAITED_MINS" -ge "$PEER_WAIT_MAX" ]; then
-              echo ">>> [PEER BARRIER] Wait cap (${PEER_WAIT_MAX}m) reached — checking fallback slim cache on peer."
+              echo ">>> [PEER BARRIER] Wait cap (${PEER_WAIT_MAX}m) reached without READY.json — checking fallback completed slim cache on peer."
               break
             fi
-            echo ">>> [PEER BARRIER] Waiting for peer (${WAITED_MINS}/${PEER_WAIT_MAX}m elapsed)..."
+            echo ">>> [PEER BARRIER] Waiting for peer READY.json (${WAITED_MINS}/${PEER_WAIT_MAX}m elapsed)..."
             sleep 60
           done
-          if [ "$PEER_READY" -eq 0 ]; then
-            curl -fsSL "https://github.com/${PEER_REPO}/releases/expanded_assets/${PEER_SNIPER_TAG}" -o /tmp/peer_assets.html 2>/dev/null || true
-            if grep -q 'ccache\.tar\.zst\.000' /tmp/peer_assets.html 2>/dev/null; then
-              echo ">>> [PEER BARRIER] Found uploaded sniper chunks on ${PEER_REPO}@${PEER_SNIPER_TAG} — proceeding with union!"
-              PEER_READY=1
-            fi
-            rm -f /tmp/peer_assets.html
-          fi
 
           ROOT_FREE_GB=$(df -Pm / | awk 'NR==2{print int($4/1024)}')
           MNT_FREE_GB=$(df -Pm /mnt 2>/dev/null | awk 'NR==2{print int($4/1024)}' || echo 0)
@@ -1725,7 +1718,6 @@ jobs:
               backup_go(lto_go)
               cur = orig
 
-              # Always keep fast-link -Wl,--lto-O0 for CFI modules that still require ThinLTO
               cur, n_o0 = re.subn(
                   r'([ \t]*)if\s+[^\n]*ctx\.Config\(\)\.Eng\(\)[^\n]*\{(\s*\n[ \t]*ltoLdFlags\s*=\s*append\(ltoLdFlags,\s*"-Wl,--lto-O0"\))',
                   r'\1if true { // CI fast-link: --lto-O0\2',
@@ -1733,7 +1725,6 @@ jobs:
                   count=1,
               )
 
-              # Prefer native GLOBAL_THINLTO=false if lto.go already checks it; otherwise disable ltoDefault()/GlobalThinLTO()
               n_def = 0
               if "GLOBAL_THINLTO" in cur:
                   print(">>> [PATCH #4 LTO] GLOBAL_THINLTO env var natively supported by lto.go (exported GLOBAL_THINLTO=false; CFI LTO preserved)")
@@ -1754,7 +1745,8 @@ jobs:
                       lto_go.write_text(orig)
                       print(">>> [PATCH #4 LTO] gofmt check failed; reverted cc/lto.go")
 
-          # --- PATCH #2 (SAFE MODE): Force D8 on apps/services/overlays, preserve APEXes & bootclasspath ---
+          # --- PATCH #2 (SAFE MODE): Force D8 on apps/services/overlays, preserve Mainline APEXes & bootclasspath ---
+          # Android 17 type-safe: returns false directly without touching proptools.Configurable[bool] fields
           dex_go = pathlib.Path("build/soong/java/dex.go")
           if os.environ.get("USE_D8", "true").lower() == "true" and dex_go.exists():
               orig = dex_go.read_text(errors="ignore")
@@ -1762,16 +1754,7 @@ jobs:
                   m = re.search(r'(?m)^func\s+\((\w+)\s+\*dexer\)\s+effectiveOptimizeEnabled\s*\((\w+)\s+[^)]*\)\s*bool\s*\{', orig)
                   if m:
                       backup_go(dex_go)
-                      rec, ctx_var = m.group(1), m.group(2)
-                      has_shrink_res = (
-                          bool(re.search(r'\bShrink_resources\b', orig))
-                          and f'{rec}.dexProperties.Optimize' in orig
-                          and '"github.com/google/blueprint/proptools"' in orig
-                      )
-                      if has_shrink_res:
-                          inner = f'\t\tif !proptools.Bool({rec}.dexProperties.Optimize.Shrink_resources) {{\n\t\t\treturn false\n\t\t}}\n'
-                      else:
-                          inner = '\t\treturn false\n'
+                      ctx_var = m.group(2)
                       guard = (
                           f'{m.group(0)}\n'
                           f'\t// CI_SAFE_D8_PATCH: Force fast D8 on system/UI apps; keep R8 on Mainline APEXes & bootclasspath\n'
@@ -1779,13 +1762,13 @@ jobs:
                           f'\t\tstrings.HasPrefix(_ciDir, "packages/services/") ||\n'
                           f'\t\tstrings.HasPrefix(_ciDir, "packages/overlays/") ||\n'
                           f'\t\tstrings.HasPrefix(_ciDir, "frameworks/base/packages/") {{\n'
-                          f'{inner}'
+                          f'\t\treturn false\n'
                           f'\t}}'
                       )
                       new_text = orig[:m.start()] + guard + orig[m.end():]
                       dex_go.write_text(new_text)
                       if gofmt_ok(dex_go):
-                          print(f">>> [PATCH #2 SAFE D8] Applied to build/soong/java/dex.go (shrink_resources_guard={has_shrink_res})")
+                          print(">>> [PATCH #2 SAFE D8] Applied cleanly to build/soong/java/dex.go")
                       else:
                           dex_go.write_text(orig)
                           print(">>> [PATCH #2 SAFE D8] gofmt check failed; reverted java/dex.go")
@@ -1800,7 +1783,6 @@ jobs:
           export GLOBAL_THINLTO=false
           export SKIP_ABI_CHECKS=true
           export RUN_ERROR_PRONE=false
-          export WITHOUT_CHECK_API=true
           export SKIP_BOOT_JARS_CHECK=true
           export DISABLE_ARTIFACT_PATH_REQUIREMENTS=true
 
@@ -2117,7 +2099,7 @@ jobs:
             fi
 
             # Build Disjoint Split Plan with STRICT PER-LIBRARY PRIORITY ISOLATION:
-            # start  -> cronet FIRST, then frameworks_av, art, boringssl, protobuf, media_codecs, libcxx
+            # start  -> cronet FIRST, then frameworks_av, art, boringssl, protobuf+libplatformprotos, media_codecs, libcxx
             # middle -> webrtc FIRST, then skia, icu, tensorflow, pdfium_v8, gpu_graphics, chromium_misc, llvm_clang
             MY_SLOT="$MY_SLOT" python3 - <<'PY'
           import os, pathlib
@@ -2132,7 +2114,7 @@ jobs:
               ("frameworks_av", ("frameworks/av",)),
               ("art",           ("/art/",)),
               ("boringssl",     ("boringssl",)),
-              ("protobuf",      ("protobuf",)),
+              ("protobuf",      ("protobuf", "libplatformprotos")),
               ("media_codecs",  ("ffmpeg", "libvpx", "libaom", "dav1d")),
               ("libcxx",        ("libcxx",)),
           ]
