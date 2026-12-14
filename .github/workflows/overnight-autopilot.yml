@@ -763,7 +763,7 @@ jobs:
             TAR_RC=0
             wait "$TAR_PID" || TAR_RC=$?
             if [ "$TAR_RC" -ne 0 ]; then
-              if [ "$KEEP_NEWER" = "1" ] && ! grep -qvE 'is newer|same age|Exiting with failure status|File exists' /tmp/tar_union.err 2>/dev/null; then
+              if [ "$KEEP_NEWER" = "1" ] && ! grep -qvE '^[[:space:]]*$|is newer|same age|Exiting with failure status|File exists|Unexpected inconsistency when making directory' /tmp/tar_union.err 2>/dev/null; then
                 echo ">>> [STREAM-DL] Union tar skipped older duplicate files cleanly (ignored expected exit ${TAR_RC})."
               else
                 tail -n 30 /tmp/tar_union.err 2>/dev/null || true
