@@ -354,7 +354,7 @@ jobs:
             vm.dirty_expire_centisecs=6000 \
             2>/dev/null || sudo sysctl -w vm.swappiness=100 vm.page-cluster=0
 
-          # Multi-threaded C *R depfile scanner (for warm Stage 1 Sniper sweeps)
+          # Multi-threaded C cache entry depfile scanner (ccache 4.0-4.14+ layout-agnostic)
           cat <<'CEOF' > /tmp/ccache_obj_scanner.c
           #define _GNU_SOURCE
           #include <dirent.h>
@@ -378,6 +378,11 @@ jobs:
                      c == '_' || c == '-' || c == '+' || c == '@' || c == ',';
           }
 
+          static int has_suffix(const char *s, const char *suf) {
+              size_t sl = strlen(s), fl = strlen(suf);
+              return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+          }
+
           static void add_path(const char *p) {
               if (g_count == g_cap) {
                   size_t ncap = g_cap ? g_cap * 2 : 65536;
@@ -390,24 +395,26 @@ jobs:
               if (dup) g_paths[g_count++] = dup;
           }
 
-          static void collect_files(const char *dir) {
+          static void collect_files(const char *dir, int depth) {
               DIR *d = opendir(dir);
               if (!d) return;
               struct dirent *de;
               char full[4096];
               while ((de = readdir(d)) != NULL) {
                   const char *name = de->d_name;
-                  if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+                  if (name[0] == '.') continue;
                   if (strcmp(name, "tmp") == 0) continue;
                   int n = snprintf(full, sizeof(full), "%s/%s", dir, name);
                   if (n <= 0 || (size_t)n >= sizeof(full)) continue;
                   struct stat st;
                   if (lstat(full, &st) != 0) continue;
                   if (S_ISDIR(st.st_mode)) {
-                      collect_files(full);
-                  } else if (S_ISREG(st.st_mode)) {
-                      size_t len = strlen(name);
-                      if (len > 10 && name[len - 1] == 'R') add_path(full);
+                      collect_files(full, depth + 1);
+                  } else if (S_ISREG(st.st_mode) && depth >= 1) {
+                      if (st.st_size <= 16) continue;
+                      if (strcmp(name, "stats") == 0 || strcmp(name, "ccache.conf") == 0 || strcmp(name, "CACHEDIR.TAG") == 0) continue;
+                      if (has_suffix(name, ".lock") || has_suffix(name, ".tmp")) continue;
+                      add_path(full);
                   }
               }
               closedir(d);
@@ -477,7 +484,7 @@ jobs:
                       continue;
                   }
                   size_t search_lim = (size_t)n < 4096 ? (size_t)n : 4096;
-                  const unsigned char *m = (const unsigned char *)memmem(inbuf + 4, search_lim - 4, zmagic, 4);
+                  const unsigned char *m = (const unsigned char *)memmem(inbuf, search_lim, zmagic, 4);
                   size_t carry = 0;
                   if (m != NULL) {
                       ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
@@ -512,7 +519,15 @@ jobs:
                                   memmove(outbuf, outbuf + out.pos - keep, keep);
                                   carry = keep;
                               }
-                              if (ret == 0 || (in.pos == prev_in && out.pos == prev_out)) {
+                              if (ret == 0) {
+                                  if (in.pos + 4 <= in.size && memcmp((const unsigned char *)in.src + in.pos, zmagic, 4) == 0) {
+                                      ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only);
+                                      continue;
+                                  }
+                                  done = 1;
+                                  break;
+                              }
+                              if (in.pos == prev_in && out.pos == prev_out) {
                                   done = 1;
                                   break;
                               }
@@ -547,8 +562,8 @@ jobs:
               int nthreads = (argc >= 3) ? atoi(argv[2]) : 4;
               if (nthreads < 1) nthreads = 1;
               if (nthreads > 16) nthreads = 16;
-              collect_files(argv[1]);
-              fprintf(stderr, ">>> [SCANNER] Discovered %zu *R files across %s (%d threads)\n", g_count, argv[1], nthreads);
+              collect_files(argv[1], 0);
+              fprintf(stderr, ">>> [SCANNER] Discovered %zu cache files across %s (%d threads)\n", g_count, argv[1], nthreads);
               if (g_count == 0) return 0;
               pthread_t tids[16];
               int ids[16];
@@ -565,7 +580,7 @@ jobs:
           sudo gcc -O3 -Wall -pthread /tmp/ccache_obj_scanner.c -lzstd -o /usr/local/bin/ccache_obj_scanner
           rm -f /tmp/ccache_obj_scanner.c
 
-          # Self-Test 1: Verify ccache 4.14.4 + cross-mtime content hit + read_only stats_log -v + -X 15 + *R scanner
+          # Self-Test 1: Verify ccache 4.14.4 + cross-mtime content hit + read_only stats_log -v + --print-stats + -X 15 + scanner
           SELF_ROOT="/tmp/ci_selftest"
           rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt /tmp/ci_selftest_stats.log /tmp/ci_selftest_ro.log /tmp/gcc_ts_ref
           mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/out/selftest" "$SELF_ROOT/out/soong/.intermediates/selftest/obj" /tmp/ccache-tmp
@@ -605,17 +620,28 @@ jobs:
           ccache -d "$SELF_ROOT/.ccache" -o read_only=false
           ccache -d "$SELF_ROOT/.ccache" -o stats_log=/tmp/ci_selftest_stats.log
           (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/soong/.intermediates/selftest/obj/probe2.o.d -c probe2.c -o out/soong/.intermediates/selftest/obj/probe2.o)
+          rm -f "$SELF_ROOT/out/soong/.intermediates/selftest/obj/probe2.o"
+          HITS_PRE=$(ccache -d "$SELF_ROOT/.ccache" --print-stats | awk -F'\t' '/^(direct_cache_hit|preprocessed_cache_hit)\t/{s+=$2} END{print s+0}')
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/soong/.intermediates/selftest/obj/probe2.o.d -c probe2.c -o out/soong/.intermediates/selftest/obj/probe2.o)
+          HITS_POST=$(ccache -d "$SELF_ROOT/.ccache" --print-stats | awk -F'\t' '/^(direct_cache_hit|preprocessed_cache_hit)\t/{s+=$2} END{print s+0}')
+          if [ "${HITS_POST:-0}" -le "${HITS_PRE:-0}" ]; then
+            echo ">>> ERROR: --print-stats hit delta check failed (before=${HITS_PRE}, after=${HITS_POST})!"
+            ccache -d "$SELF_ROOT/.ccache" --print-stats || true
+            exit 1
+          fi
+
           ccache -d "$SELF_ROOT/.ccache" -X 15
           ccache -d "$SELF_ROOT/.ccache" -s -v >/dev/null
           /usr/local/bin/ccache_obj_scanner "$SELF_ROOT/.ccache" 2
           if ! grep -qx 'out/selftest/probe.o' /tmp/ccache_scan_t*.txt 2>/dev/null \
             || ! grep -qx 'out/soong/.intermediates/selftest/obj/probe2.o' /tmp/ccache_scan_t*.txt 2>/dev/null; then
-            echo ">>> ERROR: *R scanner / L15 recompress self-test failed!"
+            echo ">>> ERROR: cache scanner / L15 recompress self-test failed!"
+            find "$SELF_ROOT/.ccache" -maxdepth 4 -ls 2>/dev/null || true
             cat /tmp/ccache_scan_t*.txt 2>/dev/null || true
             exit 1
           fi
           rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt /tmp/ci_selftest_stats.log /tmp/ci_selftest_ro.log
-          echo ">>> [SELF-TEST 1/2] CCache ${CCACHE_VER} + cross-mtime content hit + read_only -v + -X 15 + *R scanner PASSED!"
+          echo ">>> [SELF-TEST 1/2] CCache ${CCACHE_VER} + cross-mtime hit + --print-stats + -X 15 + scanner PASSED!"
 
           # Streaming 1.8GB SHA256-verified chunk uploader & FIFO downloader (zero temp disk bloat)
           cat <<'FILTEREOF' > /tmp/upload_chunk_filter.sh
@@ -972,7 +998,8 @@ jobs:
           stream_upload_tar "$UNION_PARENT" ".ccache" "$UNION_TAG" "ccache.tar.zst" \
             "Slim CCache Union ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
             "Autonomous 2-account unified slim (ccache ${CCACHE_VER}, content check, -g0, no-default-LTO) ccache (${UNION_MB}MB, L${RECOMPRESS_LEVEL}, peer_merged=${PEER_READY})." \
-            "{\"session_id\":\"${SESSION_ID}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"max_gb\":${CCACHE_SIZE_GB},\"compression_level\":${RECOMPRESS_LEVEL},\"peer_merged\":${PEER_READY}}"
+            "{\"session_id\":\"${SESSION_ID}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"max_gb\":${CCACHE_SIZE_GB},\"compression_level\":${RECOMPRESS_LEVEL},\"peer_merged\":${PEER_READY}}" \
+            "--exclude=.ccache/tmp"
 
           for t in $(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("ccache-slim-") and r["tag_name"]!=keep))' "$UNION_TAG" 2>/dev/null || true); do
             gh release delete "$t" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
@@ -1690,7 +1717,7 @@ jobs:
               return r.returncode == 0
 
           def backup_go(path):
-              rel_key = str(path).replace("/", "__")
+              rel_key = str(path).replace("/", "@@")
               dst = bak_dir / rel_key
               if not dst.exists():
                   shutil.copy2(path, dst)
@@ -1728,7 +1755,7 @@ jobs:
                       patched_files.append(f"{rel}({n})")
                   else:
                       p.write_text(orig)
-                      (bak_dir / rel.replace("/", "__")).unlink(missing_ok=True)
+                      (bak_dir / rel.replace("/", "@@")).unlink(missing_ok=True)
                       print(f">>> [PATCH #3 C/C++] gofmt check failed; reverted {rel}")
 
           if total_g_patched > 0:
@@ -1757,7 +1784,7 @@ jobs:
                       print(">>> [PATCH #3 RUST] Stripped Rust debuginfo -> debuginfo=0 in build/soong/rust/config/global.go")
                   else:
                       rust_global.write_text(orig)
-                      (bak_dir / str(rust_global).replace("/", "__")).unlink(missing_ok=True)
+                      (bak_dir / str(rust_global).replace("/", "@@")).unlink(missing_ok=True)
                       print(">>> [PATCH #3 RUST] gofmt check failed; reverted rust/config/global.go")
               else:
                   print(">>> [PATCH #3 RUST] No debuginfo flag matched in rust/config/global.go")
@@ -1798,7 +1825,7 @@ jobs:
                       print(f">>> [PATCH #4 LTO] Applied cleanly (--lto-O0={n_o0 > 0}, defaultOff={n_def > 0 or 'GLOBAL_THINLTO' in cur})")
                   else:
                       lto_go.write_text(orig)
-                      (bak_dir / str(lto_go).replace("/", "__")).unlink(missing_ok=True)
+                      (bak_dir / str(lto_go).replace("/", "@@")).unlink(missing_ok=True)
                       print(">>> [PATCH #4 LTO] gofmt check failed; reverted cc/lto.go")
 
           # --- PATCH #2 (SAFE MODE): Force D8 on apps/services/overlays, preserve Mainline APEXes & bootclasspath ---
@@ -1826,7 +1853,7 @@ jobs:
                           print(">>> [PATCH #2 SAFE D8] Applied cleanly to build/soong/java/dex.go")
                       else:
                           dex_go.write_text(orig)
-                          (bak_dir / str(dex_go).replace("/", "__")).unlink(missing_ok=True)
+                          (bak_dir / str(dex_go).replace("/", "@@")).unlink(missing_ok=True)
                           print(">>> [PATCH #2 SAFE D8] gofmt check failed; reverted java/dex.go")
                   else:
                       print(">>> [PATCH #2 SAFE D8] effectiveOptimizeEnabled signature not found; relying on SOONG_PARTIAL_COMPILE=use_d8")
@@ -1997,7 +2024,7 @@ jobs:
           bak_dir = pathlib.Path("/tmp/go_patch_bak")
           if bak_dir.exists():
               for bak in list(bak_dir.iterdir()):
-                  rel = bak.name.replace("__", "/")
+                  rel = bak.name.replace("@@", "/")
                   if rel in log:
                       shutil.copy2(bak, rel)
                       bak.unlink()
@@ -2262,28 +2289,30 @@ jobs:
                   echo ">>> [CRONET PROBE] Testing cacheability of 1 target: ${PROBE_OBJ}"
                   set +e
                   PROBE_CMD=$("$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -t commands "$PROBE_OBJ" 2>/dev/null | tail -n 1)
-                  echo ">>> [CRONET PROBE] Command: ${PROBE_CMD}"
                   "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -j"$JOBS" "$PROBE_OBJ" </dev/null
                   P1_RC=$?
+                  HITS_BEFORE=$(ccache -d "$HOME/evox/.ccache" --print-stats 2>/dev/null | awk -F'\t' '/^(direct_cache_hit|preprocessed_cache_hit)\t/{s+=$2} END{print s+0}')
                   rm -rf /tmp/cronet_ccdbg
                   mkdir -p /tmp/cronet_ccdbg
                   rm -f "$PROBE_OBJ"
                   CCACHE_DEBUG=1 CCACHE_DEBUGDIR=/tmp/cronet_ccdbg "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -j1 "$PROBE_OBJ" </dev/null
                   P2_RC=$?
+                  HITS_AFTER=$(ccache -d "$HOME/evox/.ccache" --print-stats 2>/dev/null | awk -F'\t' '/^(direct_cache_hit|preprocessed_cache_hit)\t/{s+=$2} END{print s+0}')
+                  CCDBG_LOGS=$(find /tmp/cronet_ccdbg -type f -name '*.ccache-log' 2>/dev/null || true)
                   set -e
 
-                  if ls /tmp/cronet_ccdbg/*.ccache-log >/dev/null 2>&1; then
-                    echo ">>> [CRONET PROBE] ccache debug summary:"
-                    grep -hiE 'Result:|Unsupported|Too hard|Failed|Cannot|Could not|Disabling|uncacheable|Compiler check' /tmp/cronet_ccdbg/*.ccache-log | head -n 30 || true
-                    if grep -qiE 'Result:[[:space:]]*(direct|preprocessed)_cache_hit' /tmp/cronet_ccdbg/*.ccache-log; then
-                      echo ">>> [CRONET PROBE] PASSED! ccache ${CCACHE_VER} cached cronet cleanly -> proceeding with all ${GCNT} cronet objs!"
-                    else
-                      echo ">>> [CRONET PROBE] STILL UNCACHEABLE! Skipping cronet in Stage 1 to save ~90m for cacheable heavy libraries!"
-                      rm -rf /tmp/cronet_ccdbg
-                      continue
-                    fi
+                  if [ "${HITS_AFTER:-0}" -gt "${HITS_BEFORE:-0}" ]; then
+                    echo ">>> [CRONET PROBE] PASSED! ccache ${CCACHE_VER} hit cronet (hits ${HITS_BEFORE} -> ${HITS_AFTER}) -> caching all ${GCNT} cronet objs!"
                   else
-                    echo ">>> [CRONET PROBE] No ccache-log produced (P1=${P1_RC}, P2=${P2_RC}) — cronet may not invoke ccache; skipping cronet in Stage 1!"
+                    echo ">>> [CRONET PROBE] STILL UNCACHEABLE (P1=${P1_RC}, P2=${P2_RC}, hits ${HITS_BEFORE} -> ${HITS_AFTER})!"
+                    echo ">>> [CRONET PROBE] Command (trimmed): $(echo "$PROBE_CMD" | sed -E 's/( -I[^ ]+| -isystem [^ ]+)/ /g' | cut -c1-1500)"
+                    if [ -n "$CCDBG_LOGS" ]; then
+                      echo ">>> [CRONET PROBE] ccache debug summary:"
+                      echo "$CCDBG_LOGS" | xargs -r grep -hiE 'Result:|Unsupported|Too hard|Failed|Cannot|Could not|Disabling|uncacheable|Compiler check' 2>/dev/null | head -n 30 || true
+                    else
+                      echo ">>> [CRONET PROBE] No *.ccache-log created under /tmp/cronet_ccdbg — cronet command may not invoke ccache!"
+                    fi
+                    echo ">>> [CRONET PROBE] Skipping cronet in Stage 1 to save ~90m for cacheable heavy libraries!"
                     rm -rf /tmp/cronet_ccdbg
                     continue
                   fi
@@ -2429,7 +2458,7 @@ jobs:
               if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$PIPELINE_STAGE" = "rom_build" ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
                 && [ "${ROOT_FREE_MB:-99999}" -lt 12000 ] && [ $(( CUR_TS - LAST_PRUNE_TS )) -ge 240 ] && [ $(( CUR_TS - START_TS )) -ge 180 ]; then
                 touch -d "@$(( CUR_TS - 120 ))" /tmp/prune_cutoff_marker
-                find ~/evox/.ccache -mindepth 2 -type f -name '*R' -anewer /tmp/compile_start_marker ! -anewer /tmp/prune_cutoff_marker -print0 2>/dev/null > /tmp/prune_wave.list || true
+                find ~/evox/.ccache/[0-9a-f] -type f ! -name 'stats' ! -name '*.lock' ! -name '*.tmp' -anewer /tmp/compile_start_marker ! -anewer /tmp/prune_cutoff_marker -print0 2>/dev/null > /tmp/prune_wave.list || true
                 PRUNE_CNT=$(tr -cd '\0' < /tmp/prune_wave.list 2>/dev/null | wc -c || echo 0)
                 if [ "${PRUNE_CNT:-0}" -gt 0 ]; then
                   touch /tmp/ccache_shedded_partial
@@ -2440,7 +2469,7 @@ jobs:
                   sudo fstrim ~/evox 2>/dev/null || true
                   AFTER_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
                   PRUNE_WAVE=$(( PRUNE_WAVE + 1 ))
-                  echo ">>> [CCACHE PRUNE WAVE #${PRUNE_WAVE}] Deleted ${PRUNE_CNT} hit *R files | Reclaimed: ~$(( AFTER_FREE_MB - BEFORE_FREE_MB ))MB | Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+                  echo ">>> [CCACHE PRUNE WAVE #${PRUNE_WAVE}] Deleted ${PRUNE_CNT} hit cache files | Reclaimed: ~$(( AFTER_FREE_MB - BEFORE_FREE_MB ))MB | Disk Free: $(df -h / | awk 'NR==2{print $4}')"
                   ROOT_FREE_MB="$AFTER_FREE_MB"
                   LAST_TRIM_TS="$CUR_TS"
                 else
@@ -2561,6 +2590,7 @@ jobs:
           ccache -d ~/evox/.ccache -o disable=false || true
           ccache -d ~/evox/.ccache -o compiler_check=content || true
           ccache -d ~/evox/.ccache -o hash_dir=false || true
+          ccache -d ~/evox/.ccache -o temporary_dir=/tmp/ccache-tmp || true
           ccache -d ~/evox/.ccache -M "${CCACHE_SIZE_GB}G" || true
           ccache -d ~/evox/.ccache -c || true
 
@@ -2573,7 +2603,8 @@ jobs:
           stream_upload_tar "$HOME/evox" ".ccache" "$SNIPER_TAG" "ccache.tar.zst" \
             "Slim Autopilot Sniper v3 (${MY_SLOT} / ${SESSION_ID})" \
             "Split slim (ccache ${CCACHE_VER}, content check, -g0, no-default-LTO) sniper cache (${CCACHE_MB}MB, slot=${MY_SLOT})." \
-            "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}"
+            "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}" \
+            "--exclude=.ccache/tmp"
 
       # =========================================================================
       # STAGE 3 UPLOAD: FASTBOOT IMAGES OR OTA ZIP TO GITHUB RELEASES
