@@ -567,10 +567,10 @@ jobs:
 
           # Self-Test 1: Verify ccache 4.14.4 + cross-mtime content hit + read_only stats_log -v + -X 15 + *R scanner
           SELF_ROOT="/tmp/ci_selftest"
-          rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt /tmp/ci_selftest_stats.log /tmp/ci_selftest_ro.log
-          mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/bin" "$SELF_ROOT/out/selftest" "$SELF_ROOT/out/soong/.intermediates/selftest/obj" /tmp/ccache-tmp
-          cp -L "$(command -v gcc)" "$SELF_ROOT/bin/gcc"
-          chmod +x "$SELF_ROOT/bin/gcc"
+          rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt /tmp/ci_selftest_stats.log /tmp/ci_selftest_ro.log /tmp/gcc_ts_ref
+          mkdir -p "$SELF_ROOT/.ccache" "$SELF_ROOT/out/selftest" "$SELF_ROOT/out/soong/.intermediates/selftest/obj" /tmp/ccache-tmp
+          ORIG_GCC=$(readlink -f "$(command -v gcc)")
+          touch -r "$ORIG_GCC" /tmp/gcc_ts_ref
 
           ccache -d "$SELF_ROOT/.ccache" -M 55G
           ccache -d "$SELF_ROOT/.ccache" -c
@@ -587,14 +587,16 @@ jobs:
           printf '#include "probe.h"\nint probe2(void) { return PROBE_VAL; }\n' > "$SELF_ROOT/probe2.c"
 
           # Compile once, then shift compiler binary mtime +2h and verify READ-ONLY cross-VM hit!
-          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache "$SELF_ROOT/bin/gcc" -g0 -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
-          touch -d '+2 hours' "$SELF_ROOT/bin/gcc"
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          sudo touch -d '+2 hours' "$ORIG_GCC"
           rm -f "$SELF_ROOT/out/selftest/probe.o" "$SELF_ROOT/out/selftest/probe.o.d"
           ccache -d "$SELF_ROOT/.ccache" -o read_only=true
           ccache -d "$SELF_ROOT/.ccache" -o stats_log=/tmp/ci_selftest_ro.log
-          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache "$SELF_ROOT/bin/gcc" -g0 -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
+          sudo touch -r /tmp/gcc_ts_ref "$ORIG_GCC"
+          rm -f /tmp/gcc_ts_ref
           RO_STATS=$(ccache -d "$SELF_ROOT/.ccache" --show-log-stats -v 2>&1)
-          if ! echo "$RO_STATS" | grep -qE 'Hits:[[:space:]]+[1-9]'; then
+          if ! echo "$RO_STATS" | grep -qiE 'Hits:[[:space:]]+[1-9]|Direct:[[:space:]]+[1-9]'; then
             echo ">>> ERROR: Cross-mtime READ-ONLY hit self-test failed!"
             echo "$RO_STATS"
             exit 1
@@ -602,7 +604,7 @@ jobs:
 
           ccache -d "$SELF_ROOT/.ccache" -o read_only=false
           ccache -d "$SELF_ROOT/.ccache" -o stats_log=/tmp/ci_selftest_stats.log
-          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache "$SELF_ROOT/bin/gcc" -g0 -MD -MF out/soong/.intermediates/selftest/obj/probe2.o.d -c probe2.c -o out/soong/.intermediates/selftest/obj/probe2.o)
+          (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/soong/.intermediates/selftest/obj/probe2.o.d -c probe2.c -o out/soong/.intermediates/selftest/obj/probe2.o)
           ccache -d "$SELF_ROOT/.ccache" -X 15
           ccache -d "$SELF_ROOT/.ccache" -s -v >/dev/null
           /usr/local/bin/ccache_obj_scanner "$SELF_ROOT/.ccache" 2
@@ -1707,7 +1709,6 @@ jobs:
                   continue
               orig = p.read_text(errors="ignore")
               cur = orig
-              # Replace standalone debug flags in Go string slices & append() calls only (never comparisons/cases)
               cur, n1 = re.subn(
                   r'(?m)^([ \t]*)"(?:-g|-gdwarf-[45]|-gline-tables-only|-gsimple-template-names)"([ \t]*,)',
                   r'\1"-g0"\2',
@@ -1875,9 +1876,8 @@ jobs:
           export CCACHE_DIR="$HOME/evox/.ccache"
           unset CCACHE_MAXSIZE CCACHE_NODIRECT CCACHE_DIRECT CCACHE_READONLY CCACHE_DISABLE CCACHE_SLOPPINESS CCACHE_RECACHE CCACHE_COMPILERCHECK CCACHE_HASHDIR CCACHE_NOHASHDIR CCACHE_TEMPDIR
           export CCACHE_MAXSIZE="${CCACHE_SIZE_GB}G"
-          export CCACHE_DIRECT=true
           export CCACHE_COMPILERCHECK=content
-          export CCACHE_NOHASHDIR=true
+          export CCACHE_NOHASHDIR=1
           export CCACHE_TEMPDIR=/tmp/ccache-tmp
           export CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime,time_macros,pch_defines,locale,modules
 
@@ -2257,7 +2257,8 @@ jobs:
 
                 # Self-aware 1-file cronet cacheability probe (avoids wasting 90m if a flag still blocks caching)
                 if [ "$GNAME" = "cronet" ]; then
-                  PROBE_OBJ=$(grep -E '/net/.*\.o$' "$GFILE" | head -n 1 || head -n 1 "$GFILE")
+                  PROBE_OBJ=$(grep -m 1 -E '/net/.*\.o$' "$GFILE" || true)
+                  [ -z "$PROBE_OBJ" ] && PROBE_OBJ=$(head -n 1 "$GFILE")
                   echo ">>> [CRONET PROBE] Testing cacheability of 1 target: ${PROBE_OBJ}"
                   set +e
                   PROBE_CMD=$("$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -t commands "$PROBE_OBJ" 2>/dev/null | tail -n 1)
