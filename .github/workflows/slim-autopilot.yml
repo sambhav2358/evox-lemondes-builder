@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17 GMS) - Slim Autopilot v5 (2-Pass Sniper + Merged Union)
+name: Build Evolution X (Android 17 GMS) - Slim Autopilot v5.1.1 (2-Pass Sniper + Merged Union)
 
 on:
   workflow_dispatch:
@@ -34,7 +34,7 @@ on:
       peer_wait_max_mins:
         description: "Stage 2 max wait for peer account to finish Stage 2 small-lib sniper (minutes)"
         type: choice
-        default: "90"
+        default: "120"
         options:
           - "120"
           - "90"
@@ -83,7 +83,7 @@ env:
   WORKFLOW_FILE: "slim-autopilot.yml"
   PRIMARY_REPO: "sambhav-2358/evox-lemonades-builder"
   SECONDARY_REPO: "sambhav2358/evox-lemondes-builder"
-  RECOMPRESS_LEVEL: "15"
+  RECOMPRESS_LEVEL: "6"
   MAX_PASS: "167"
   STATE_TAG: "slim-autopilot-state"
   CACHE_SCHEMA: "v4-cc414-noafdo-nolto-g0"
@@ -209,7 +209,7 @@ jobs:
             echo "PEER_SLOT=${PEER_SLOT}"
             echo "SESSION_ID=${SESSION_ID}"
             echo "CCACHE_SIZE_GB=${{ inputs.ccache_size_gb || '55' }}"
-            echo "PEER_WAIT_MAX=${{ inputs.peer_wait_max_mins || '90' }}"
+            echo "PEER_WAIT_MAX=${{ inputs.peer_wait_max_mins || '120' }}"
             echo "OUTPUT_MODE=${{ inputs.output_mode || 'fastboot' }}"
             echo "USE_D8=${{ inputs.use_d8 != false && 'true' || 'false' }}"
           } >> "$GITHUB_ENV"
@@ -283,7 +283,7 @@ jobs:
           mkdir -p /tmp/ccache_bin
           for VARIANT in "linux-x86_64-musl-static" "linux-x86_64-glibc"; do
             CC_URL="https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-${VARIANT}.tar.xz"
-            if curl -fsSL --retry 3 --retry-delay 4 "$CC_URL" -o /tmp/ccache_bin/ccache.tar.xz \
+            if curl -fsSL --connect-timeout 15 --speed-time 60 --speed-limit 10240 --retry 3 --retry-delay 4 "$CC_URL" -o /tmp/ccache_bin/ccache.tar.xz \
               && tar -xJf /tmp/ccache_bin/ccache.tar.xz -C /tmp/ccache_bin --strip-components=1; then
               sudo install -m 0755 /tmp/ccache_bin/ccache /usr/bin/ccache
               if /usr/bin/ccache --version >/dev/null 2>&1; then
@@ -308,7 +308,7 @@ jobs:
           sudo find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' \) -delete 2>/dev/null || true
           sudo journalctl --vacuum-size=1M 2>/dev/null || true
           gh --version
-          ccache --version | head -n 1
+          ccache --version | awk 'NR==1{print; exit}'
 
           ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || true)
           if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
@@ -335,7 +335,7 @@ jobs:
           sudo mkswap "$ZDEV"
           sudo swapon -p 100 "$ZDEV"
 
-          if swapon --show=NAME --noheadings 2>/dev/null | grep -q zram; then
+          if swapon --show=NAME --noheadings 2>/dev/null | awk '/zram/{found=1} END{exit !found}'; then
             for sf in $(swapon --show=NAME,TYPE --noheadings 2>/dev/null | awk '$2=="file"{print $1}'); do
               echo ">>> Removing default disk swapfile: $sf"
               sudo swapoff "$sf" 2>/dev/null || true
@@ -386,7 +386,7 @@ jobs:
 
           cat <<'IOEOF' > /tmp/cache_io.sh
           #!/usr/bin/env bash
-          set -euo pipefail
+          # Sourced helper library — intentionally does NOT mutate caller shell options (no set -u leak)
 
           # Atomic clean ccache.conf writer (eliminates ccache -o corruption permanently)
           # Usage: write_ccache_conf <dir> <max_size:55G|0> <comp_level> <read_only:true|false> [stats_log_path]
@@ -420,7 +420,7 @@ jobs:
             local TAG="$2"
             local WANT="$3"
             local GOT
-            GOT=$(curl -fsSL --retry 2 --retry-delay 3 "https://github.com/${REPO}/releases/download/${TAG}/READY.json" 2>/dev/null \
+            GOT=$(curl -fsSL --connect-timeout 15 --max-time 45 --retry 2 --retry-delay 3 "https://github.com/${REPO}/releases/download/${TAG}/READY.json" 2>/dev/null \
               | jq -r '.cache_schema // empty' 2>/dev/null || true)
             [ "$GOT" = "$WANT" ]
           }
@@ -435,6 +435,7 @@ jobs:
             local EXTRA_JSON="${7:-}"
             [ -z "$EXTRA_JSON" ] && EXTRA_JSON="{}"
             local EXTRA_TAR_ARGS="${8:-}"
+            local EXTRA_ASSETS="${9:-}"
             local WORK="/tmp/upload_work_${PREFIX//[^a-zA-Z0-9]/_}"
             rm -rf "$WORK" && mkdir -p "$WORK"
 
@@ -474,6 +475,26 @@ jobs:
               json.dump(doc, f, indent=2)
           PYEOF
 
+            if [ -n "$EXTRA_ASSETS" ]; then
+              local AFILE AOK
+              for AFILE in $EXTRA_ASSETS; do
+                [ -f "$AFILE" ] || continue
+                AOK=0
+                for i in 1 2 3 4; do
+                  if gh release upload "$TAG" "$AFILE" -R "$GITHUB_REPOSITORY" --clobber; then
+                    AOK=1
+                    break
+                  fi
+                  sleep $((i * 5))
+                done
+                if [ "$AOK" -ne 1 ]; then
+                  echo ">>> [STREAM-UP] ERROR: Failed to upload extra asset ${AFILE} after 4 attempts!" >&2
+                  rm -rf "$WORK"
+                  return 1
+                fi
+              done
+            fi
+
             local READY_OK=0
             for i in 1 2 3 4; do
               if gh release upload "$TAG" "$WORK/READY.json" -R "$GITHUB_REPOSITORY" --clobber; then
@@ -500,7 +521,7 @@ jobs:
             local DL_TSV="$WORK/dl.tsv"
             : > "$DL_TSV"
 
-            if curl -fsSL --retry 3 --retry-delay 3 "$READY_URL" -o "$WORK/READY.json" 2>/dev/null \
+            if curl -fsSL --connect-timeout 15 --max-time 45 --retry 3 --retry-delay 3 "$READY_URL" -o "$WORK/READY.json" 2>/dev/null \
               && jq -e '.status == "ready" and (.parts | length > 0)' "$WORK/READY.json" >/dev/null 2>&1; then
               python3 - "$WORK/READY.json" "$REPO" "$TAG" "$DL_TSV" <<'PYEOF'
           import json, sys
@@ -513,7 +534,7 @@ jobs:
           PYEOF
             else
               echo ">>> [STREAM-DL] No READY.json on ${REPO}@${TAG}; scanning expanded assets..."
-              curl -fsSL --retry 4 --retry-delay 5 "https://github.com/${REPO}/releases/expanded_assets/${TAG}" \
+              curl -fsSL --connect-timeout 15 --max-time 60 --retry 4 --retry-delay 5 "https://github.com/${REPO}/releases/expanded_assets/${TAG}" \
                 | grep -oE "/${REPO}/releases/download/${TAG}/${PREFIX_RE}[^\"'<> ]+" \
                 | sort -u \
                 | awk '{n=$0; sub(/^.*\//,"",n); print n "\thttps://github.com" $0 "\t"}' > "$DL_TSV" || true
@@ -546,7 +567,7 @@ jobs:
                 local TMP_CHUNK="$WORK/$NAME"
                 local OK=0
                 for TRY in 1 2 3 4 5; do
-                  if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o "$TMP_CHUNK" "$URL"; then
+                  if curl -fsSL --connect-timeout 15 --speed-time 60 --speed-limit 10240 --retry 3 --retry-all-errors --retry-delay 5 -o "$TMP_CHUNK" "$URL"; then
                     if [ -n "$EXPECTED_SHA" ]; then
                       local GOT_SHA
                       GOT_SHA=$(sha256sum "$TMP_CHUNK" | awk '{print $1}')
@@ -564,7 +585,9 @@ jobs:
                 done
                 if [ "$OK" -ne 1 ]; then
                   echo ">>> [STREAM-DL] ERROR: Failed verified download of ${NAME}" >&2
-                  exit 1
+                  kill "$TAR_PID" 2>/dev/null || true
+                  rm -rf "$WORK"
+                  return 1
                 fi
                 echo ">>> [STREAM-DL] Verified & piped chunk ${IDX}/${COUNT}: ${NAME}" >&2
                 cat "$TMP_CHUNK"
@@ -607,7 +630,7 @@ jobs:
           find_latest_public_ccache_tag() {
             local REPO="$1"
             local TAG_PFX="${2:-ccache-slim-}"
-            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/${REPO}/releases" \
+            curl -fsSL --connect-timeout 15 --max-time 45 --retry 3 --retry-delay 5 "https://github.com/${REPO}/releases" \
               | grep -oE "/${REPO}/releases/tag/${TAG_PFX}[^\"'<> ]+" \
               | head -n 1 | awk -F/ '{print $NF}' || true
           }
@@ -859,7 +882,7 @@ jobs:
               (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
               sudo touch -d '+2 hours' "$ORIG_GCC"
               rm -f "$SELF_ROOT/out/selftest/probe.o" "$SELF_ROOT/out/selftest/probe.o.d"
-              write_ccache_conf "$SELF_ROOT/.ccache" "55G" "15" "true" "/tmp/ci_selftest_ro.log"
+              write_ccache_conf "$SELF_ROOT/.ccache" "55G" "${RECOMPRESS_LEVEL}" "true" "/tmp/ci_selftest_ro.log"
               (cd "$SELF_ROOT" && CCACHE_DIR="$SELF_ROOT/.ccache" ccache gcc -g0 -MD -MF out/selftest/probe.o.d -c probe.c -o out/selftest/probe.o)
               sudo touch -r /tmp/gcc_ts_ref "$ORIG_GCC"
               rm -f /tmp/gcc_ts_ref
@@ -881,7 +904,7 @@ jobs:
                 exit 1
               fi
 
-              ccache -d "$SELF_ROOT/.ccache" -X 15
+              ccache -d "$SELF_ROOT/.ccache" -X "${RECOMPRESS_LEVEL}"
               /usr/local/bin/ccache_obj_scanner "$SELF_ROOT/.ccache" 2
               if ! grep -qx 'out/selftest/probe.o' /tmp/ccache_scan_t*.txt 2>/dev/null \
                 || ! grep -qx 'out/soong/.intermediates/selftest/obj/probe2.o' /tmp/ccache_scan_t*.txt 2>/dev/null; then
@@ -890,12 +913,12 @@ jobs:
                 exit 1
               fi
               rm -rf "$SELF_ROOT" /tmp/ccache_scan_t*.txt /tmp/ci_selftest_ro.log
-              echo ">>> [SELF-TEST] CCache ${CCACHE_VER} + atomic ccache.conf + cross-mtime hit + -X 15 + scanner PASSED!"
+              echo ">>> [SELF-TEST] CCache ${CCACHE_VER} + atomic ccache.conf + cross-mtime hit + -X ${RECOMPRESS_LEVEL} + scanner PASSED!"
             fi
           fi
 
           mkdir -p ~/bin /tmp/ccache-tmp
-          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
           git config --global user.name "Builder"
@@ -929,21 +952,52 @@ jobs:
           mkdir -p ~/evox/.ccache
           rm -rf /tmp/cache_present /tmp/soong_pin /tmp/tree_revs.txt
 
+          # Resolve GRAPH_TAG up front so pinned_revs.txt and soong-graph.tar.zst ALWAYS come from the exact same release
+          GRAPH_TAG=""
+          if curl -fsSL --connect-timeout 15 --max-time 30 "https://github.com/${REPO_SLUG}/releases/download/soong-graph-slim-${SESSION_ID}/READY.json" >/dev/null 2>&1; then
+            GRAPH_TAG="soong-graph-slim-${SESSION_ID}"
+          else
+            GRAPH_TAG=$(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c '
+          import json, sys
+          rels = [
+              (r.get("published_at") or r.get("created_at") or "", r["tag_name"])
+              for r in json.load(sys.stdin)
+              if r.get("tag_name","").startswith("soong-graph-slim-")
+              and not r.get("draft")
+              and any(a.get("name","").startswith("soong-graph.tar.zst") for a in r.get("assets",[]))
+          ]
+          rels.sort(reverse=True)
+          print(rels[0][1] if rels else "")
+          ' 2>/dev/null || true)
+          fi
+          echo ">>> [GRAPH RESOLVER] Selected graph release: ${GRAPH_TAG:-NONE}"
+
           (
             set -eo pipefail
             source /tmp/cache_io.sh
 
             if [ "$PIPELINE_STAGE" = "rom_build" ]; then
               UNION_TAG=$([ "$REPO_SLUG" = "$PRIMARY_REPO" ] && echo "ccache-slim-union-${SESSION_ID}" || echo "ccache-slim-self-union-${SESSION_ID}")
+              PEER_UNION_TAG=$([ "$PEER_REPO" = "$PRIMARY_REPO" ] && echo "ccache-slim-union-${SESSION_ID}" || echo "ccache-slim-self-union-${SESSION_ID}")
               echo ">>> [BG-CACHE] Stage 3 streaming unified slim ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} cache: ${REPO_SLUG}@${UNION_TAG}..."
               if ! stream_download_tar "$REPO_SLUG" "$UNION_TAG" "$HOME/evox" 'ccache\.tar\.zst\.' 0; then
                 OWN_PFX=$([ "$REPO_SLUG" = "$PRIMARY_REPO" ] && echo "ccache-slim-union-" || echo "ccache-slim-self-union-")
                 FALLBACK=$(find_latest_local_ccache_tag "$REPO_SLUG" "$OWN_PFX")
                 if [ -n "$FALLBACK" ] && check_cache_schema "$REPO_SLUG" "$FALLBACK" "$CACHE_SCHEMA"; then
+                  echo ">>> [BG-CACHE] Falling back to own latest union cache: ${REPO_SLUG}@${FALLBACK}"
                   stream_download_tar "$REPO_SLUG" "$FALLBACK" "$HOME/evox" 'ccache\.tar\.zst\.' 0
+                elif check_cache_schema "$PEER_REPO" "$PEER_UNION_TAG" "$CACHE_SCHEMA"; then
+                  echo ">>> [BG-CACHE] Falling back to peer session union cache: ${PEER_REPO}@${PEER_UNION_TAG}"
+                  stream_download_tar "$PEER_REPO" "$PEER_UNION_TAG" "$HOME/evox" 'ccache\.tar\.zst\.' 0
                 else
-                  echo ">>> [BG-CACHE] ERROR: No schema-matched (${CACHE_SCHEMA}) slim union cache found!"
-                  exit 1
+                  PEER_FALLBACK=$(find_latest_public_ccache_tag "$PEER_REPO" "ccache-slim-")
+                  if [ -n "$PEER_FALLBACK" ] && check_cache_schema "$PEER_REPO" "$PEER_FALLBACK" "$CACHE_SCHEMA"; then
+                    echo ">>> [BG-CACHE] Falling back to peer latest union cache: ${PEER_REPO}@${PEER_FALLBACK}"
+                    stream_download_tar "$PEER_REPO" "$PEER_FALLBACK" "$HOME/evox" 'ccache\.tar\.zst\.' 0
+                  else
+                    echo ">>> [BG-CACHE] ERROR: No schema-matched (${CACHE_SCHEMA}) slim union cache found on either account!"
+                    exit 1
+                  fi
                 fi
               fi
               touch /tmp/cache_present
@@ -987,12 +1041,11 @@ jobs:
               fi
             fi
 
-            # Both Stage 2 (sniper2_union) and Stage 3 (rom_build) pin against Stage 1's uploaded Soong graph
-            if [ "$PIPELINE_STAGE" = "sniper2_union" ] || [ "$PIPELINE_STAGE" = "rom_build" ]; then
+            # Both Stage 2 (sniper2_union) and Stage 3 (rom_build) pin against the exact resolved GRAPH_TAG
+            if [ -n "$GRAPH_TAG" ] && { [ "$PIPELINE_STAGE" = "sniper2_union" ] || [ "$PIPELINE_STAGE" = "rom_build" ]; }; then
               mkdir -p /tmp/soong_pin
-              GRAPH_TAG="soong-graph-slim-${SESSION_ID}"
               for meta in pinned_revs.txt frameworks_av_rev.txt frameworks_av_src.txt; do
-                curl -fsSL --retry 3 "https://github.com/${REPO_SLUG}/releases/download/${GRAPH_TAG}/${meta}" -o "/tmp/soong_pin/${meta}" 2>/dev/null || true
+                curl -fsSL --connect-timeout 15 --max-time 45 --retry 3 "https://github.com/${REPO_SLUG}/releases/download/${GRAPH_TAG}/${meta}" -o "/tmp/soong_pin/${meta}" 2>/dev/null || true
               done
             fi
           ) > /tmp/ccache_dl.log 2>&1 &
@@ -1031,10 +1084,14 @@ jobs:
           python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
           eatmydata xargs -a /tmp/batch1.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
           record_batch_revs /tmp/batch1.txt
-          find .repo -name "*.pack" -delete
+          if [ "$PIPELINE_STAGE" = "sniper" ]; then
+            find .repo -name "*.pack" -delete
+          fi
           eatmydata xargs -a /tmp/batch2.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
           record_batch_revs /tmp/batch2.txt
-          find .repo -name "*.pack" -delete
+          if [ "$PIPELINE_STAGE" = "sniper" ]; then
+            find .repo -name "*.pack" -delete
+          fi
 
           set +e
           wait $CCACHE_DL_PID
@@ -1087,6 +1144,8 @@ jobs:
                   f.write(f"{p} {cur[p]}\n")
           PY
           fi
+          # Safe to delete .repo git packs AFTER [GRAPH PINNER] has finished all git checkouts
+          find .repo -name "*.pack" -delete 2>/dev/null || true
 
           AV_SRC="evox"
           if [ -d frameworks/av ]; then
@@ -1143,25 +1202,6 @@ jobs:
 
           # Restore manifest-matched Soong graph across ALL stages (0s Soong in Stage 2 & Stage 3!)
           GRAPH_VALID="false"
-          GRAPH_TAG=""
-          if curl -fsSL "https://github.com/${REPO_SLUG}/releases/download/soong-graph-slim-${SESSION_ID}/READY.json" >/dev/null 2>&1; then
-            GRAPH_TAG="soong-graph-slim-${SESSION_ID}"
-          fi
-          if [ -z "$GRAPH_TAG" ]; then
-            GRAPH_TAG=$(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c '
-          import json, sys
-          rels = [
-              (r.get("published_at") or r.get("created_at") or "", r["tag_name"])
-              for r in json.load(sys.stdin)
-              if r.get("tag_name","").startswith("soong-graph-slim-")
-              and not r.get("draft")
-              and any(a.get("name","").startswith("soong-graph.tar.zst") for a in r.get("assets",[]))
-          ]
-          rels.sort(reverse=True)
-          print(rels[0][1] if rels else "")
-          ' 2>/dev/null || true)
-          fi
-
           if [ -n "$GRAPH_TAG" ]; then
             echo ">>> [GRAPH CACHE] Streaming slim Ninja graph (${REPO_SLUG}@${GRAPH_TAG}) into ~/evox..."
             if stream_download_tar "$REPO_SLUG" "$GRAPH_TAG" "$HOME/evox" 'soong-graph\.tar\.zst' 0; then
@@ -1190,7 +1230,7 @@ jobs:
       #   Stage 2 (sniper2_union): SkipSoong=1 -> 2.5h Small Quick Libs only
       #   Stage 3 (rom_build):     SkipSoong=1 -> Read-Only Union -> m droid
       # =========================================================================
-      - name: 5. Configure Target & Execute Stage (Slim Cuts v5 + No-AFDO + No-LTO + 2-Pass Split)
+      - name: 5. Configure Target & Execute Stage (Slim Cuts v5.1 + No-AFDO + No-LTO + 2-Pass Split)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -1224,6 +1264,8 @@ jobs:
               cat <<'MK' >> "$mk"
 
           # --- CI_SLIM_V4_FLAGS (Speed, Density, AVF & APEX Optimizations) ---
+          TARGET_BOOT_ANIMATION_RES := 1080
+          TARGET_BUILD_APERTURE_CAMERA := false
           WITH_DEXPREOPT := false
           DONT_DEXPREOPT_PREBUILTS := true
           WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := false
@@ -1247,11 +1289,11 @@ jobs:
           if p.exists():
               text = p.read_text(errors="ignore")
               if "CI_STRIP_PACKAGES" not in text:
+                  # Clear CUSTOM_LOCALES before every CUSTOM_LOCALES check/info block in product_config.mk
                   text, n_loc = re.subn(
-                      r'(?m)^([ \t]*)(ifneq[^\n]*CUSTOM_LOCALES[^\n]*|ifdef[ \t]+CUSTOM_LOCALES)',
+                      r'(?m)^([ \t]*)(ifneq[^\n]*CUSTOM_LOCALES[^\n]*|ifdef[ \t]+CUSTOM_LOCALES|\$\(info[^\n]*Adding CUSTOM_LOCALES[^\n]*)',
                       r'\1CUSTOM_LOCALES :=\n\1\2',
                       text,
-                      count=1,
                   )
                   m = re.search(r"(?m)^[ \t]*(?:\$\(call\s+readonly-product-vars\)|\.KATI_READONLY\s*:?=\s*[^\n]*(?:PRODUCT_PACKAGES|_product_var_list))", text)
                   if m:
@@ -1879,7 +1921,7 @@ jobs:
           if [ "$PIPELINE_STAGE" = "rom_build" ]; then
             CCACHE_RO_MODE=1
             write_ccache_conf "$CCACHE_DIR" "${CCACHE_SIZE_GB}G" "${RECOMPRESS_LEVEL}" "true" "/tmp/ccache_stats.log"
-            echo ">>> [CCACHE MODE] Stage 3 READ-ONLY + STATS_LOG (${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} slim, content check; relatime wave pruning <12GB armed)"
+            echo ">>> [CCACHE MODE] Stage 3 READ-ONLY + STATS_LOG (${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} slim, content check; emergency shed <6GB@75% or <4GB armed)"
           else
             CCACHE_RO_MODE=0
             write_ccache_conf "$CCACHE_DIR" "${CCACHE_SIZE_GB}G" "1" "false" ""
@@ -2013,23 +2055,27 @@ jobs:
           upload_soong_graph_for_session() {
             local GRAPH_TAG="soong-graph-slim-${SESSION_ID}"
             local EXISTING_SHA
-            EXISTING_SHA=$(curl -fsSL "https://github.com/${REPO_SLUG}/releases/download/${GRAPH_TAG}/READY.json" 2>/dev/null \
+            EXISTING_SHA=$(curl -fsSL --connect-timeout 15 --max-time 30 "https://github.com/${REPO_SLUG}/releases/download/${GRAPH_TAG}/READY.json" 2>/dev/null \
               | jq -r '.manifest_sha // empty' 2>/dev/null || true)
             if [ -n "$EXISTING_SHA" ] && [ "$EXISTING_SHA" = "$MANIFEST_SHA" ]; then
               echo ">>> [SOONG GRAPH] ${REPO_SLUG}@${GRAPH_TAG} already up to date (SHA=${MANIFEST_SHA}); skipping duplicate upload."
               return 0
             fi
 
-            echo ">>> [SOONG GRAPH] Uploading clean Ninja graph right after 'm nothing' -> ${REPO_SLUG}@${GRAPH_TAG}..."
+            # Reclaim /swapfile2 space before staging 1.8GB upload chunks
+            if [ -f /swapfile2 ] && ! pgrep -x soong_build >/dev/null; then
+              sudo swapoff /swapfile2 2>/dev/null && sudo rm -f /swapfile2 || true
+            fi
+
+            echo ">>> [SOONG GRAPH] Uploading clean Ninja graph + pinned SHAs right after 'm nothing' -> ${REPO_SLUG}@${GRAPH_TAG}..."
             printf '%s\n' "$MANIFEST_SHA" > out/.ci_manifest_sha
+            LC_ALL=C sort -u /tmp/tree_revs.txt > /tmp/pinned_revs.txt
             stream_upload_tar "$HOME/evox" "out" "$GRAPH_TAG" "soong-graph.tar.zst" \
-              "Slim Soong/Ninja Graph v5 (${SESSION_ID})" \
+              "Slim Soong/Ninja Graph v5.1 (${SESSION_ID})" \
               "Pinned manifest-matched slim Ninja graph uploaded in Stage 1 (SHA=${MANIFEST_SHA}, schema=${GRAPH_SCHEMA})." \
               "{\"session_id\":\"${SESSION_ID}\",\"manifest_sha\":\"${MANIFEST_SHA}\",\"graph_schema\":\"${GRAPH_SCHEMA}\",\"cache_schema\":\"${CACHE_SCHEMA}\"}" \
-              "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/soong/.temp"
-
-            LC_ALL=C sort -u /tmp/tree_revs.txt > /tmp/pinned_revs.txt
-            gh release upload "$GRAPH_TAG" /tmp/pinned_revs.txt /tmp/frameworks_av_rev.txt /tmp/frameworks_av_src.txt -R "$REPO_SLUG" --clobber
+              "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/soong/.temp" \
+              "/tmp/pinned_revs.txt /tmp/frameworks_av_rev.txt /tmp/frameworks_av_src.txt"
 
             for g in $(gh api "repos/${REPO_SLUG}/releases?per_page=100" | python3 -c 'import json,sys; keep=sys.argv[1]; print("\n".join(r["tag_name"] for r in json.load(sys.stdin) if r.get("tag_name","").startswith("soong-graph-slim-") and r["tag_name"]!=keep))' "$GRAPH_TAG" 2>/dev/null || true); do
               gh release delete "$g" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
@@ -2149,29 +2195,19 @@ jobs:
           all_heavy_keys = tuple(k for _, ks in (heavy_start_groups + heavy_middle_groups) for k in ks)
 
           buckets = {name: [] for name, _ in my_groups}
-          rest_uncached = []
+          all_small = []
 
-          for o in raw:
-              if o in cached:
-                  continue
+          # Partition FULL sorted graph BEFORE filtering cached so both accounts compute the EXACT same midpoint!
+          for o in sorted(raw):
               lo = o.lower()
-              if stage == "sniper2_union":
-                  # Stage 2 strictly runs ONLY small quick libraries (skips all heavy libraries)
-                  if any(k in lo for k in all_heavy_keys):
-                      continue
-                  rest_uncached.append(o)
+              if any(k in lo for k in all_heavy_keys):
+                  if stage == "sniper" and o not in cached:
+                      for name, keys in my_groups:
+                          if any(k in lo for k in keys):
+                              buckets[name].append(o)
+                              break
               else:
-                  matched = None
-                  for name, keys in my_groups:
-                      if any(k in lo for k in keys):
-                          matched = name
-                          break
-                  if matched is not None:
-                      buckets[matched].append(o)
-                  elif any(k in lo for k in peer_keys):
-                      continue
-                  else:
-                      rest_uncached.append(o)
+                  all_small.append(o)
 
           manifest_lines = []
           summary_parts = []
@@ -2189,16 +2225,18 @@ jobs:
 
           open("/tmp/evo_heavy_manifest.tsv", "w").write(("\n".join(manifest_lines) + "\n") if manifest_lines else "")
 
-          # Disjoint split of small quick libraries: start=0%->50%->100%, middle=50%->100%->0%
-          if slot == "middle":
-              mid = len(rest_uncached) // 2
-              my_rest = rest_uncached[mid:] + rest_uncached[:mid]
-          else:
-              my_rest = rest_uncached
+          # Fixed disjoint halves on FULL sorted small-lib list:
+          #   start  -> [0 .. mid) first, spillover to [mid .. end) only if own half finishes early
+          #   middle -> [mid .. end) first, spillover to [0 .. mid) only if own half finishes early
+          mid = len(all_small) // 2
+          first_half = [o for o in all_small[:mid] if o not in cached]
+          second_half = [o for o in all_small[mid:] if o not in cached]
+          my_rest = (second_half + first_half) if slot == "middle" else (first_half + second_half)
+          own_half_cnt = len(second_half) if slot == "middle" else len(first_half)
 
           open("/tmp/evo_rest_objs.txt", "w").write(("\n".join(my_rest) + "\n") if my_rest else "")
           mode_lbl = "SMALL-LIBS-ONLY (2.5h)" if stage == "sniper2_union" else "HEAVY-FIRST"
-          print(f">>> [SPLIT SNIPER: {slot.upper()} | {mode_lbl}] Graph={len(raw)} | ScannedCached={len(cached)} | HeavyQueue={total_heavy} | SmallQuickQueue={len(my_rest)}")
+          print(f">>> [SPLIT SNIPER: {slot.upper()} | {mode_lbl}] Graph={len(raw)} | ScannedCached={len(cached)} | HeavyQueue={total_heavy} | SmallOwnHalf={own_half_cnt} | SmallTotalUncached={len(my_rest)}")
           if stage == "sniper":
               print(f">>> [STRICT PRIORITY ORDER] {', '.join(summary_parts) if summary_parts else 'NONE'}")
           PY
@@ -2217,25 +2255,29 @@ jobs:
               fi
             }
 
-            # STAGE 1 ONLY: Kernel pre-cache + Heavy Libraries (with Cronet Probe)
+            # STAGE 1 ONLY: Kernel pre-cache (strictly kernel image only, 20m cap) + Heavy Libraries (with Cronet Probe)
             if [ "$PIPELINE_STAGE" = "sniper" ]; then
-              if [ "$MY_SLOT" = "start" ] && [ "$CACHE_PRESENT" != "true" ]; then
+              if [ "$MY_SLOT" = "start" ]; then
                 KERNEL_TGT=""
-                for CAND in "out/target/product/lemonades/kernel" "bootimage"; do
+                for CAND in \
+                  "out/target/product/lemonades/kernel" \
+                  "out/target/product/lemonades/obj/KERNEL_OBJ/arch/arm64/boot/Image.gz-dtb" \
+                  "out/target/product/lemonades/obj/KERNEL_OBJ/arch/arm64/boot/Image.gz" \
+                  "out/target/product/lemonades/obj/KERNEL_OBJ/arch/arm64/boot/Image"; do
                   if "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -t query "$CAND" >/dev/null 2>&1; then
                     KERNEL_TGT="$CAND"
                     break
                   fi
                 done
                 if [ -n "$KERNEL_TGT" ]; then
-                  echo ">>> [KERNEL CACHE] Pre-caching sm8250 kernel via verified target: ${KERNEL_TGT}..."
+                  echo ">>> [KERNEL CACHE] Pre-caching sm8250 kernel via verified target: ${KERNEL_TGT} (20m cap)..."
                   set +e
-                  "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS" "$KERNEL_TGT" </dev/null
+                  timeout --signal=SIGTERM 20m "$NINJA_BIN" $NINJA_FLAGS -f "$COMBINED_NINJA" -k 0 -j"$JOBS" "$KERNEL_TGT" </dev/null
                   K_RC=$?
                   set -e
                   echo ">>> [KERNEL CACHE] Done (rc=${K_RC} | ccache=$(du -sh ~/evox/.ccache 2>/dev/null | awk '{print $1}'))"
                 else
-                  echo ">>> [KERNEL CACHE] No matching kernel target in graph; skipping cleanly."
+                  echo ">>> [KERNEL CACHE] No standalone kernel image target in graph; skipping cleanly (no bootimage bloat)."
                 fi
               fi
 
@@ -2382,8 +2424,6 @@ jobs:
 
           SWAP_REMOVED=$([ -f /swapfile2 ] && echo 0 || echo 1)
           CCACHE_SHEDDED=0
-          PRUNE_WAVE=0
-          LAST_PRUNE_TS="$START_TS"
           LAST_TRIM_TS="$START_TS"
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
@@ -2415,29 +2455,6 @@ jobs:
             if [ "$SWAP_REMOVED" -eq 1 ]; then
               CUR_TS=$(date +%s)
               ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
-
-              if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$PIPELINE_STAGE" = "rom_build" ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
-                && [ "${ROOT_FREE_MB:-99999}" -lt 12000 ] && [ $(( CUR_TS - LAST_PRUNE_TS )) -ge 240 ] && [ $(( CUR_TS - START_TS )) -ge 180 ]; then
-                touch -d "@$(( CUR_TS - 120 ))" /tmp/prune_cutoff_marker
-                find ~/evox/.ccache/[0-9a-f] -type f ! -name 'stats' ! -name '*.lock' ! -name '*.tmp' -anewer /tmp/compile_start_marker ! -anewer /tmp/prune_cutoff_marker -print0 2>/dev/null > /tmp/prune_wave.list || true
-                PRUNE_CNT=$(tr -cd '\0' < /tmp/prune_wave.list 2>/dev/null | wc -c || echo 0)
-                if [ "${PRUNE_CNT:-0}" -gt 0 ]; then
-                  touch /tmp/ccache_shedded_partial
-                  BEFORE_FREE_MB="$ROOT_FREE_MB"
-                  xargs -0 -r rm -f < /tmp/prune_wave.list 2>/dev/null || true
-                  rm -f /tmp/prune_wave.list
-                  sync
-                  sudo fstrim ~/evox 2>/dev/null || true
-                  AFTER_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
-                  PRUNE_WAVE=$(( PRUNE_WAVE + 1 ))
-                  echo ">>> [CCACHE PRUNE WAVE #${PRUNE_WAVE}] Deleted ${PRUNE_CNT} hit cache files | Reclaimed: ~$(( AFTER_FREE_MB - BEFORE_FREE_MB ))MB | Disk Free: $(df -h / | awk 'NR==2{print $4}')"
-                  ROOT_FREE_MB="$AFTER_FREE_MB"
-                  LAST_TRIM_TS="$CUR_TS"
-                else
-                  rm -f /tmp/prune_wave.list
-                fi
-                LAST_PRUNE_TS="$CUR_TS"
-              fi
 
               if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$PIPELINE_STAGE" = "rom_build" ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
                 && { { [ "${ROOT_FREE_MB:-99999}" -lt 6000 ] && [ "$NINJA_PCT" -ge 75 ]; } || [ "${ROOT_FREE_MB:-99999}" -lt 4000 ]; }; then
@@ -2552,7 +2569,7 @@ jobs:
           CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
           SNIPER1_TAG="slim-sniper1-${MY_SLOT}-${SESSION_ID}"
           stream_upload_tar "$HOME/evox" ".ccache" "$SNIPER1_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 1 v5 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 1 v5.1 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1 heavy-lib sniper cache (${CCACHE_MB}MB, slot=${MY_SLOT}, ccache ${CCACHE_VER}, no-AFDO, no-LTO, -g0)." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper1\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}" \
             "--exclude=.ccache/tmp"
@@ -2564,7 +2581,7 @@ jobs:
       # =========================================================================
       # STAGE 2 UPLOAD + PEER WAIT + MERGED L15 UNION (REMAINING ~2.5-3 HOURS)
       # =========================================================================
-      - name: 7B. [Stage 2] Upload Small-Lib Cache -> Peer Wait -> Merge -> L15 Recompress -> Upload Union
+      - name: 7B. [Stage 2] Upload Small-Lib Cache -> Peer Wait -> Merge -> L6 Recompress -> Upload Union
         if: steps.check.outputs.skip != 'true' && env.PIPELINE_STAGE == 'sniper2_union' && steps.compile.outputs.stage_ok == 'true'
         env:
           GH_TOKEN: ${{ secrets.AUTOPILOT_PAT }}
@@ -2594,7 +2611,7 @@ jobs:
 
           echo ">>> [STAGE 2 UPLOAD] Uploading own Stage 1+2 cache (${SNIPER2_MB}MB) -> ${REPO_SLUG}@${MY_SNIPER2_TAG}..."
           stream_upload_tar "$HOME/evox" ".ccache" "$MY_SNIPER2_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 2 v5 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 2 v5.1 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1+2 combined sniper cache (heavy + 2.5h small libs, ${SNIPER2_MB}MB, slot=${MY_SLOT})." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper2\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${SNIPER2_MB}}" \
             "--exclude=.ccache/tmp"
@@ -2617,10 +2634,10 @@ jobs:
           sudo rm -f /btrfs_build.img
           df -h / /mnt 2>/dev/null || df -h /
 
-          # 3. Wait for peer account's Stage 2 cache (dynamically capped to protect >=55m for merge + L15 + upload)
+          # 3. Wait for peer account's Stage 2 cache (dynamically capped to protect >=40m for merge + L6 + upload)
           ELAPSED_MINS=$(( ($(date +%s) - JOB_START_TS) / 60 ))
           REMAINING_MINS=$(( 355 - ELAPSED_MINS ))
-          DYN_WAIT_MAX=$(( REMAINING_MINS - 55 ))
+          DYN_WAIT_MAX=$(( REMAINING_MINS - 40 ))
           if [ "$DYN_WAIT_MAX" -gt "$PEER_WAIT_MAX" ]; then DYN_WAIT_MAX="$PEER_WAIT_MAX"; fi
           if [ "$DYN_WAIT_MAX" -lt 0 ]; then DYN_WAIT_MAX=0; fi
 
@@ -2629,7 +2646,7 @@ jobs:
           PEER_READY=0
           PEER_READY_URL="https://github.com/${PEER_REPO}/releases/download/${PEER_SNIPER2_TAG}/READY.json"
           while true; do
-            if curl -fsSL "$PEER_READY_URL" 2>/dev/null | jq -e --arg s "$CACHE_SCHEMA" '.status == "ready" and .cache_schema == $s' >/dev/null 2>&1; then
+            if curl -fsSL --connect-timeout 15 --max-time 30 "$PEER_READY_URL" 2>/dev/null | jq -e --arg s "$CACHE_SCHEMA" '.status == "ready" and .cache_schema == $s' >/dev/null 2>&1; then
               echo ">>> [PEER BARRIER] Peer ${PEER_REPO}@${PEER_SNIPER2_TAG} is READY! Merging immediately."
               PEER_READY=1
               break
@@ -2671,11 +2688,11 @@ jobs:
           echo ">>> [UNION] Pre-recompress unified slim stats (peer_source=${PEER_SOURCE}):"
           ccache -d "$UNION_CCACHE" -s -v || true
 
-          # 5. Recompress unified cache to L15 (reserve 25m for final upload + cleanup + auto-chain)
+          # 5. Recompress unified cache to L6 (fast ~3m; reserve 20m for final upload + cleanup + auto-chain)
           ELAPSED_MINS=$(( ($(date +%s) - JOB_START_TS) / 60 ))
           REMAINING_MINS=$(( 355 - ELAPSED_MINS ))
-          RECOMP_CAP=$(( REMAINING_MINS - 25 ))
-          if [ "$RECOMP_CAP" -gt 75 ]; then RECOMP_CAP=75; fi
+          RECOMP_CAP=$(( REMAINING_MINS - 20 ))
+          if [ "$RECOMP_CAP" -gt 25 ]; then RECOMP_CAP=25; fi
 
           if [ "$RECOMP_CAP" -ge 5 ]; then
             echo ">>> [UNION] Running multi-threaded ccache -X ${RECOMPRESS_LEVEL} (time cap: ${RECOMP_CAP}m; remaining job: ${REMAINING_MINS}m)..."
@@ -2700,7 +2717,7 @@ jobs:
           fi
 
           stream_upload_tar "$UNION_PARENT" ".ccache" "$UNION_TAG" "ccache.tar.zst" \
-            "Slim CCache Union v5 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
+            "Slim CCache Union v5.1 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
             "2-Pass Sniper Unified Slim Cache (Stage 1 Heavy + Stage 2 2.5h Small Libs; ${UNION_MB}MB, L${RECOMPRESS_LEVEL}, peer_source=${PEER_SOURCE})." \
             "{\"session_id\":\"${SESSION_ID}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"max_gb\":${CCACHE_SIZE_GB},\"compression_level\":${RECOMPRESS_LEVEL},\"peer_merged\":${PEER_READY},\"peer_source\":\"${PEER_SOURCE}\"}" \
             "--exclude=.ccache/tmp"
@@ -2759,7 +2776,7 @@ jobs:
             if [ "$(ls /tmp/rom_release/${ARCHIVE_BASE}.part* | wc -l)" -eq 1 ]; then
               mv "/tmp/rom_release/${ARCHIVE_BASE}.partaa" "/tmp/rom_release/${ARCHIVE_BASE}"
             fi
-            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v5 (${SESSION_ID} / ${MY_SLOT})."
+            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v5.1 (${SESSION_ID} / ${MY_SLOT})."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             [ -z "$ROM_ZIPS" ] && ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
@@ -2780,7 +2797,7 @@ jobs:
                 cp "$z" "/tmp/rom_release/${BASE}"
               fi
             done <<< "$ROM_ZIPS"
-            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v5 (${SESSION_ID} / ${MY_SLOT})."
+            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v5.1 (${SESSION_ID} / ${MY_SLOT})."
           fi
 
           RELEASE_TAG="evox-a17-gms-slim-${SESSION_ID}-${{ github.run_number }}"
@@ -2788,7 +2805,7 @@ jobs:
             gh release delete "$RELEASE_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
             sleep 8
             if gh release create "$RELEASE_TAG" /tmp/rom_release/* -R "$REPO_SLUG" \
-              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v5 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v5.1 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
               echo ">>> [SUCCESS] ROM uploaded to ${REPO_SLUG}@${RELEASE_TAG}!"
               exit 0
@@ -2813,34 +2830,41 @@ jobs:
             gh release create "$STATE_TAG" -R "$REPO_SLUG" --title "Slim Autopilot State" --notes "Internal state markers" --prerelease || true
           FLAG="/tmp/run-done-${RUN_ID}.flag"
           echo "stage=${PIPELINE_STAGE} session=${SESSION_ID} slot=${MY_SLOT}" > "$FLAG"
-          gh release upload "$STATE_TAG" "$FLAG" -R "$REPO_SLUG" --clobber
+          for TRY in 1 2 3; do
+            gh release upload "$STATE_TAG" "$FLAG" -R "$REPO_SLUG" --clobber && break
+            sleep $((TRY * 5))
+          done
+
+          dispatch_next_stage() {
+            local NEXT_STAGE="$1"
+            local OK=0
+            for TRY in 1 2 3; do
+              if gh workflow run "$WORKFLOW_FILE" -R "$REPO_SLUG" \
+                -f pipeline_stage="$NEXT_STAGE" \
+                -f account_slot="$MY_SLOT" \
+                -f session_id="$SESSION_ID" \
+                -f ccache_size_gb="$CCACHE_SIZE_GB" \
+                -f peer_wait_max_mins="$PEER_WAIT_MAX" \
+                -f output_mode="$OUTPUT_MODE" \
+                -f use_d8="$USE_D8" \
+                -f sniper_min_vm_score="${{ inputs.sniper_min_vm_score || '2000000' }}" \
+                -f min_vm_score="${{ inputs.min_vm_score || '2200000' }}" \
+                -f auto_reroll_slow_vm="${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}"; then
+                OK=1
+                break
+              fi
+              echo ">>> [AUTO-CHAIN] Retry ${TRY}/3 dispatching ${NEXT_STAGE}..."
+              sleep $((TRY * 10))
+            done
+            [ "$OK" -eq 1 ]
+          }
 
           if [ "$PIPELINE_STAGE" = "sniper" ]; then
-            echo ">>> [AUTO-CHAIN] Dispatching Stage 2 (sniper2_union: 2.5h small libs + L15 union) on ${REPO_SLUG} for session ${SESSION_ID}..."
-            gh workflow run "$WORKFLOW_FILE" -R "$REPO_SLUG" \
-              -f pipeline_stage=sniper2_union \
-              -f account_slot="$MY_SLOT" \
-              -f session_id="$SESSION_ID" \
-              -f ccache_size_gb="$CCACHE_SIZE_GB" \
-              -f peer_wait_max_mins="$PEER_WAIT_MAX" \
-              -f output_mode="$OUTPUT_MODE" \
-              -f use_d8="$USE_D8" \
-              -f sniper_min_vm_score="${{ inputs.sniper_min_vm_score || '2000000' }}" \
-              -f min_vm_score="${{ inputs.min_vm_score || '2200000' }}" \
-              -f auto_reroll_slow_vm="${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}"
+            echo ">>> [AUTO-CHAIN] Dispatching Stage 2 (sniper2_union: 2.5h small libs + L6 union) on ${REPO_SLUG} for session ${SESSION_ID}..."
+            dispatch_next_stage "sniper2_union"
           elif [ "$PIPELINE_STAGE" = "sniper2_union" ]; then
             echo ">>> [AUTO-CHAIN] Dispatching Stage 3 (rom_build) on ${REPO_SLUG} for session ${SESSION_ID}..."
-            gh workflow run "$WORKFLOW_FILE" -R "$REPO_SLUG" \
-              -f pipeline_stage=rom_build \
-              -f account_slot="$MY_SLOT" \
-              -f session_id="$SESSION_ID" \
-              -f ccache_size_gb="$CCACHE_SIZE_GB" \
-              -f peer_wait_max_mins="$PEER_WAIT_MAX" \
-              -f output_mode="$OUTPUT_MODE" \
-              -f use_d8="$USE_D8" \
-              -f sniper_min_vm_score="${{ inputs.sniper_min_vm_score || '2000000' }}" \
-              -f min_vm_score="${{ inputs.min_vm_score || '2200000' }}" \
-              -f auto_reroll_slow_vm="${{ inputs.auto_reroll_slow_vm != false && 'true' || 'false' }}"
+            dispatch_next_stage "rom_build"
           else
             echo ">>> [AUTOPILOT COMPLETE] Stage 3 ROM build finished & uploaded!"
             gh release delete "slim-sniper1-${MY_SLOT}-${SESSION_ID}" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
