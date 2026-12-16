@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17 GMS) - Slim Autopilot v4 (167 Tries)
+name: Build Evolution X (Android 17 GMS) - Slim Autopilot v4.1 (167 Tries)
 
 on:
   workflow_dispatch:
@@ -1287,9 +1287,9 @@ jobs:
           df -h / ~/evox
 
       # =========================================================================
-      # CONFIGURE & COMPILE (SLIM CUTS v4 + NO-AFDO + NO-LTO + KERNEL + PROBE)
+      # CONFIGURE & COMPILE (SLIM CUTS v4.1 + NO-AFDO + NO-LTO + KERNEL + PROBE)
       # =========================================================================
-      - name: 6. Configure Target & Execute Stage (Slim Cuts v4 + No-AFDO + No-LTO + Cronet Probe)
+      - name: 6. Configure Target & Execute Stage (Slim Cuts v4.1 + No-AFDO + No-LTO + Cronet Probe)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -1708,7 +1708,7 @@ jobs:
           )
           echo ">>> Soong graph-skip ready: $SOONG_SKIP_PATCHED"
 
-          # Verified Compiler, Rust, AFDO, LTO, Lint & D8 Patches (all backed up for auto-rollback)
+          # Verified Compiler, Rust, AFDO, LTO & Safe D8 Patches (Patch #18 Lint removed; all backed up for auto-rollback)
           rm -rf /tmp/go_patch_bak
           mkdir -p /tmp/go_patch_bak
           USE_D8="$USE_D8" python3 - <<'PY'
@@ -1863,29 +1863,6 @@ jobs:
                       print(">>> [PATCH #2 LTO] gofmt check failed; reverted cc/lto.go")
               else:
                   print(f">>> [PATCH #2 LTO] native_DISABLE_LTO={has_disable_lto} (--lto-O0 unchanged)")
-
-          # --- PATCH #18: Disable Android Lint via linter.enabled() == false ---
-          lint_go = pathlib.Path("build/soong/java/lint.go")
-          if lint_go.exists():
-              orig = lint_go.read_text(errors="ignore")
-              if "CI_DISABLE_LINT" not in orig:
-                  cur, n_lint = re.subn(
-                      r'(?m)^(func\s+\(\w+\s+\*linter\)\s+enabled\s*\([^)]*\)\s*bool\s*\{)',
-                      r'\1\n\tif true { return false } // CI_DISABLE_LINT',
-                      orig,
-                      count=1,
-                  )
-                  if n_lint > 0:
-                      backup_go(lint_go)
-                      lint_go.write_text(cur)
-                      if gofmt_ok(lint_go):
-                          print(">>> [PATCH #18 LINT] Disabled Android Lint cleanly in build/soong/java/lint.go")
-                      else:
-                          lint_go.write_text(orig)
-                          (bak_dir / str(lint_go).replace("/", "@@")).unlink(missing_ok=True)
-                          print(">>> [PATCH #18 LINT] gofmt check failed; reverted java/lint.go")
-                  else:
-                      print(">>> [PATCH #18 LINT] linter.enabled() signature not found; skipped")
 
           # --- PATCH #2 (SAFE D8): Force D8 on apps/services/overlays, preserve Mainline APEXes & bootclasspath ---
           dex_go = pathlib.Path("build/soong/java/dex.go")
@@ -2173,7 +2150,7 @@ jobs:
 
             GRAPH_TAG="soong-graph-slim-${SESSION_ID}"
             stream_upload_tar "$HOME/evox" "out" "$GRAPH_TAG" "soong-graph.tar.zst" \
-              "Slim Soong/Ninja Graph v4 (${SESSION_ID})" \
+              "Slim Soong/Ninja Graph v4.1 (${SESSION_ID})" \
               "Pinned manifest-matched slim Ninja graph (SHA=${MANIFEST_SHA}, schema=${GRAPH_SCHEMA})." \
               "{\"session_id\":\"${SESSION_ID}\",\"manifest_sha\":\"${MANIFEST_SHA}\",\"graph_schema\":\"${GRAPH_SCHEMA}\",\"cache_schema\":\"${CACHE_SCHEMA}\"}" \
               "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/soong/.temp"
@@ -2657,7 +2634,7 @@ jobs:
           CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
           SNIPER_TAG="slim-sniper-${MY_SLOT}-${SESSION_ID}"
           stream_upload_tar "$HOME/evox" ".ccache" "$SNIPER_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper v4 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper v4.1 (${MY_SLOT} / ${SESSION_ID})" \
             "Split slim (ccache ${CCACHE_VER}, content check, no-AFDO, no-LTO, -g0) sniper cache (${CCACHE_MB}MB, slot=${MY_SLOT})." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}" \
             "--exclude=.ccache/tmp"
@@ -2705,7 +2682,7 @@ jobs:
             if [ "$(ls /tmp/rom_release/${ARCHIVE_BASE}.part* | wc -l)" -eq 1 ]; then
               mv "/tmp/rom_release/${ARCHIVE_BASE}.partaa" "/tmp/rom_release/${ARCHIVE_BASE}"
             fi
-            RELEASE_NOTES="Slim Fastboot build (explicit lemonades partitions) via Slim Autopilot v4 (${SESSION_ID} / ${MY_SLOT})."
+            RELEASE_NOTES="Slim Fastboot build (explicit lemonades partitions) via Slim Autopilot v4.1 (${SESSION_ID} / ${MY_SLOT})."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             [ -z "$ROM_ZIPS" ] && ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
@@ -2726,7 +2703,7 @@ jobs:
                 cp "$z" "/tmp/rom_release/${BASE}"
               fi
             done <<< "$ROM_ZIPS"
-            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v4 (${SESSION_ID} / ${MY_SLOT})."
+            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v4.1 (${SESSION_ID} / ${MY_SLOT})."
           fi
 
           RELEASE_TAG="evox-a17-gms-slim-${SESSION_ID}-${{ github.run_number }}"
@@ -2734,7 +2711,7 @@ jobs:
             gh release delete "$RELEASE_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
             sleep 8
             if gh release create "$RELEASE_TAG" /tmp/rom_release/* -R "$REPO_SLUG" \
-              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v4 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v4.1 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
               echo ">>> [SUCCESS] ROM uploaded to ${REPO_SLUG}@${RELEASE_TAG}!"
               exit 0
