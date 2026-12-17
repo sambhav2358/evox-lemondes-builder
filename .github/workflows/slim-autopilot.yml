@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17 GMS) - Slim Autopilot v5.2 (2-Pass Sniper + Merged Union)
+name: Build Evolution X (Android 17 GMS) - Slim Autopilot v5.3 (2-Pass Sniper + Merged Union)
 
 on:
   workflow_dispatch:
@@ -1099,12 +1099,32 @@ jobs:
 
           repo manifest -o /tmp/resolved.xml
           python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
-          eatmydata xargs -a /tmp/batch1.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch1.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
+          sync_batch_with_backoff() {
+            local BFILE="$1" INIT_J="$2"
+            shift 2
+            if eatmydata xargs -a "$BFILE" repo sync -c -j"$INIT_J" --no-clone-bundle --no-tags --optimized-fetch --prune; then
+              return 0
+            fi
+            local SPEC WAIT_S RETRY_J
+            for SPEC in "$@"; do
+              WAIT_S="${SPEC%%:*}"
+              RETRY_J="${SPEC##*:}"
+              echo ">>> [REPO SYNC RETRY] Hit network/429 error on ${BFILE}; backing off ${WAIT_S}s then retrying with -j${RETRY_J}..."
+              sleep "$WAIT_S"
+              if eatmydata xargs -a "$BFILE" repo sync -c -j"$RETRY_J" --no-clone-bundle --no-tags --force-sync; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          sync_batch_with_backoff /tmp/batch1.txt 12 30:6 75:4
           record_batch_revs /tmp/batch1.txt
           if [ "$PIPELINE_STAGE" = "sniper" ]; then
             find .repo -name "*.pack" -delete
           fi
-          eatmydata xargs -a /tmp/batch2.txt repo sync -c -j12 --no-clone-bundle --no-tags --optimized-fetch --prune || { sleep 15; eatmydata xargs -a /tmp/batch2.txt repo sync -c -j4 --no-clone-bundle --no-tags --force-sync; }
+          # Prebuilts (esp. prebuilts/rust on android.googlesource.com) hit anonymous HTTP 429 at -j12; use -j6 + backoff
+          sync_batch_with_backoff /tmp/batch2.txt 6 45:3 90:2 120:1
           record_batch_revs /tmp/batch2.txt
           if [ "$PIPELINE_STAGE" = "sniper" ]; then
             find .repo -name "*.pack" -delete
@@ -1252,7 +1272,7 @@ jobs:
       #   Stage 2 (sniper2_union): SkipSoong=1 -> 2.5h Small Quick Libs only
       #   Stage 3 (rom_build):     SkipSoong=1 -> Read-Only Union -> m droid
       # =========================================================================
-      - name: 5. Configure Target & Execute Stage (Slim Cuts v5.2 + No-AFDO + No-LTO + 2-Pass Split)
+      - name: 5. Configure Target & Execute Stage (Slim Cuts v5.3 + No-AFDO + No-LTO + 2-Pass Split)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -1303,6 +1323,60 @@ jobs:
             fi
           }
           apply_device_flags
+
+          # Fix ARM32 -g0 BIONIC_STOP_UNWIND (.cfi_undefined lr requires .cfi_startproc which ARM32 EHABI omits under -g0)
+          # AND strip -fprofile-list=... from Android.bp (e.g. external/cronet/exclude_coverage.list) which ccache rejects as unsupported_compiler_option
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          # 1. Bionic ARM32 BIONIC_STOP_UNWIND guard (keeps AArch64 .cfi_undefined lr intact; preserves SkipSoong=1 & existing cache!)
+          macros_h = pathlib.Path("bionic/libc/platform/bionic/macros.h")
+          if macros_h.exists():
+              mtxt = macros_h.read_text(errors="ignore")
+              if "CI_ARM32_STOP_UNWIND_FIX" not in mtxt:
+                  new_mtxt, n_b = re.subn(
+                      r'(?m)^([ \t]*#define[ \t]+BIONIC_STOP_UNWIND[ \t]+asm[ \t]+volatile\("\.cfi_undefined[ \t]+lr"\)[ \t]*)$',
+                      (
+                          "// CI_ARM32_STOP_UNWIND_FIX: ARM32 EHABI omits .cfi_startproc under -g0\n"
+                          "#if defined(__arm__)\n"
+                          "#define BIONIC_STOP_UNWIND do {} while (0)\n"
+                          "#else\n"
+                          r"\1" "\n"
+                          "#endif"
+                      ),
+                      mtxt,
+                  )
+                  if n_b > 0:
+                      macros_h.write_text(new_mtxt)
+                      print(f">>> [PATCH BIONIC ARM32] Guarded BIONIC_STOP_UNWIND for __arm__ under -g0 (matches={n_b})")
+                  else:
+                      print(">>> [PATCH BIONIC ARM32] BIONIC_STOP_UNWIND line not matched; printing context:")
+                      for idx, ln in enumerate(mtxt.splitlines(), 1):
+                          if "BIONIC_STOP_UNWIND" in ln:
+                              print(f"    {idx}: {ln}")
+
+          # 2. Strip ccache-incompatible -fprofile-list=... from Android.bp files (unlocks all 11,758 cronet objs!)
+          skip_dirs = {".repo", ".git", "out"}
+          stripped_files, stripped_hits = 0, 0
+          for dirpath, dirnames, filenames in os.walk("."):
+              dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+              for fname in filenames:
+                  if not fname.endswith(".bp"):
+                      continue
+                  bp = pathlib.Path(dirpath) / fname
+                  raw = bp.read_text(errors="ignore")
+                  if "-fprofile-list=" not in raw:
+                      continue
+                  cur, n1 = re.subn(r'(?m)^[ \t]*"-fprofile-list=[^"]*"[ \t]*,?[ \t]*(?://[^\n]*)?\n', '', raw)
+                  cur, n2 = re.subn(r'"-fprofile-list=[^"]*"\s*,\s*', '', cur)
+                  cur, n3 = re.subn(r',\s*"-fprofile-list=[^"]*"', '', cur)
+                  cur, n4 = re.subn(r'\[\s*"-fprofile-list=[^"]*"\s*\]', '[]', cur)
+                  if cur != raw:
+                      bp.write_text(cur)
+                      stripped_files += 1
+                      stripped_hits += (n1 + n2 + n3 + n4)
+          print(f">>> [PATCH PROFILE-LIST] Stripped {stripped_hits} -fprofile-list=... flag(s) across {stripped_files} Android.bp file(s)")
+          PY
 
           # Strip non-essential packages + force-clear CUSTOM_LOCALES & uncompressed APEX before readonly lock
           python3 - <<'PY'
@@ -2092,7 +2166,7 @@ jobs:
             printf '%s\n' "$MANIFEST_SHA" > out/.ci_manifest_sha
             LC_ALL=C sort -u /tmp/tree_revs.txt > /tmp/pinned_revs.txt
             stream_upload_tar "$HOME/evox" "out" "$GRAPH_TAG" "soong-graph.tar.zst" \
-              "Slim Soong/Ninja Graph v5.2 (${SESSION_ID})" \
+              "Slim Soong/Ninja Graph v5.3 (${SESSION_ID})" \
               "Pinned manifest-matched slim Ninja graph uploaded in Stage 1 (SHA=${MANIFEST_SHA}, schema=${GRAPH_SCHEMA})." \
               "{\"session_id\":\"${SESSION_ID}\",\"manifest_sha\":\"${MANIFEST_SHA}\",\"graph_schema\":\"${GRAPH_SCHEMA}\",\"cache_schema\":\"${CACHE_SCHEMA}\"}" \
               "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/soong/.temp" \
@@ -2590,7 +2664,7 @@ jobs:
           CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
           SNIPER1_TAG="slim-sniper1-${MY_SLOT}-${SESSION_ID}"
           stream_upload_tar "$HOME/evox" ".ccache" "$SNIPER1_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 1 v5.2 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 1 v5.3 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1 heavy-lib sniper cache (${CCACHE_MB}MB, slot=${MY_SLOT}, ccache ${CCACHE_VER}, no-AFDO, no-LTO, -g0)." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper1\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}" \
             "--exclude=.ccache/tmp"
@@ -2632,7 +2706,7 @@ jobs:
 
           echo ">>> [STAGE 2 UPLOAD] Uploading own Stage 1+2 cache (${SNIPER2_MB}MB) -> ${REPO_SLUG}@${MY_SNIPER2_TAG}..."
           stream_upload_tar "$HOME/evox" ".ccache" "$MY_SNIPER2_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 2 v5.2 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 2 v5.3 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1+2 combined sniper cache (heavy + 2.5h small libs, ${SNIPER2_MB}MB, slot=${MY_SLOT})." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper2\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${SNIPER2_MB}}" \
             "--exclude=.ccache/tmp"
@@ -2741,7 +2815,7 @@ jobs:
           fi
 
           stream_upload_tar "$UNION_PARENT" ".ccache" "$UNION_TAG" "ccache.tar.zst" \
-            "Slim CCache Union v5.2 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
+            "Slim CCache Union v5.3 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
             "2-Pass Sniper Unified Slim Cache (Stage 1 Heavy + Stage 2 2.5h Small Libs; ${UNION_MB}MB, L${RECOMPRESS_LEVEL}, peer_source=${PEER_SOURCE})." \
             "{\"session_id\":\"${SESSION_ID}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"max_gb\":${CCACHE_SIZE_GB},\"compression_level\":${RECOMPRESS_LEVEL},\"peer_merged\":${PEER_READY},\"peer_source\":\"${PEER_SOURCE}\"}" \
             "--exclude=.ccache/tmp"
@@ -2800,7 +2874,7 @@ jobs:
             if [ "$(ls /tmp/rom_release/${ARCHIVE_BASE}.part* | wc -l)" -eq 1 ]; then
               mv "/tmp/rom_release/${ARCHIVE_BASE}.partaa" "/tmp/rom_release/${ARCHIVE_BASE}"
             fi
-            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v5.2 (${SESSION_ID} / ${MY_SLOT})."
+            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v5.3 (${SESSION_ID} / ${MY_SLOT})."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             [ -z "$ROM_ZIPS" ] && ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
@@ -2821,7 +2895,7 @@ jobs:
                 cp "$z" "/tmp/rom_release/${BASE}"
               fi
             done <<< "$ROM_ZIPS"
-            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v5.2 (${SESSION_ID} / ${MY_SLOT})."
+            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v5.3 (${SESSION_ID} / ${MY_SLOT})."
           fi
 
           RELEASE_TAG="evox-a17-gms-slim-${SESSION_ID}-${{ github.run_number }}"
@@ -2829,7 +2903,7 @@ jobs:
             gh release delete "$RELEASE_TAG" -R "$REPO_SLUG" --yes --cleanup-tag 2>/dev/null || true
             sleep 8
             if gh release create "$RELEASE_TAG" /tmp/rom_release/* -R "$REPO_SLUG" \
-              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v5.2 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v5.3 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
               echo ">>> [SUCCESS] ROM uploaded to ${REPO_SLUG}@${RELEASE_TAG}!"
               exit 0
