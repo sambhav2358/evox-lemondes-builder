@@ -92,7 +92,7 @@ env:
   MAX_PASS: "167"
   STATE_TAG: "slim-autopilot-state"
   CACHE_SCHEMA: "v4-cc414-noafdo-nolto-g0"
-  GRAPH_SCHEMA: "v15-cnb-noafdo-nolto-noproflist-g0-d8-vab7g-capex-signed-slim"
+  GRAPH_SCHEMA: "v15-cnb-noafdo-nolto-noproflist-g0-d8-vab7g-capex-signed-alllang-slim"
   CCACHE_VER: "4.14.4"
 
 jobs:
@@ -1401,7 +1401,6 @@ jobs:
           PRODUCT_AAPT_PREF_CONFIG := xxhdpi
           PRODUCT_AVF_ENABLED := false
           PRODUCT_COMPRESSED_APEX := true
-          CUSTOM_LOCALES :=
           MK
             fi
           }
@@ -1756,24 +1755,17 @@ jobs:
                               print(f"    {idx}: {ln}")
           PY
 
-          # Strip non-essential packages + force-clear CUSTOM_LOCALES & uncompressed APEX before readonly lock
+          # Strip non-essential packages + enforce compressed APEX before readonly lock (all languages/locales preserved)
           python3 - <<'PY'
           import pathlib, re
           p = pathlib.Path("build/make/core/product_config.mk")
           if p.exists():
               text = p.read_text(errors="ignore")
               if "CI_STRIP_PACKAGES" not in text:
-                  # Clear CUSTOM_LOCALES before AOSP computes extra_locales / checks CUSTOM_LOCALES in product_config.mk
-                  text, n_loc = re.subn(
-                      r'(?m)^([ \t]*)(extra_locales[ \t]*:?=[^\n]*CUSTOM_LOCALES[^\n]*|ifneq[^\n]*CUSTOM_LOCALES[^\n]*|ifdef[ \t]+CUSTOM_LOCALES)',
-                      r'\1CUSTOM_LOCALES :=\n\1\2',
-                      text,
-                  )
                   m = re.search(r"(?m)^[ \t]*(?:\$\(call\s+readonly-product-vars\)|\.KATI_READONLY\s*:?=\s*[^\n]*(?:PRODUCT_PACKAGES|_product_var_list))", text)
                   if m:
                       snippet = (
-                          "# --- CI Slim Package, Locale & APEX Filter (before readonly-product-vars) ---\n"
-                          "CUSTOM_LOCALES :=\n"
+                          "# --- CI Slim Package & APEX Filter (before readonly-product-vars; all languages enabled) ---\n"
                           "PRODUCT_COMPRESSED_APEX := true\n"
                           "CI_STRIP_PACKAGES := "
                           "Aperture Glimpse Twelve Seedvault Updater Etar Recorder LineageRecorder "
@@ -1793,28 +1785,7 @@ jobs:
                           "PRODUCT_PACKAGES := $(filter-out $(CI_STRIP_PACKAGES),$(PRODUCT_PACKAGES))\n"
                       )
                       p.write_text(text[:m.start()] + snippet + text[m.start():])
-                      print(f">>> Applied slim package/locale/APEX filter (CUSTOM_LOCALES pre-clear={n_loc > 0}; Core GMS intact)")
-          PY
-
-          python3 - <<'PY'
-          import pathlib, re
-          for rel in (
-              "build/make/target/product/languages_default.mk",
-              "build/make/target/product/languages_full.mk",
-              "build/make/target/product/locales_full.mk",
-              "build/make/target/product/locales_defaults.mk",
-          ):
-              p = pathlib.Path(rel)
-              if p.exists():
-                  text = p.read_text(errors="ignore")
-                  new_text, n = re.subn(
-                      r"PRODUCT_LOCALES\s*([:+]?=)\s*(?:[^\n\\]*\\\n)*[^\n]*",
-                      lambda m: m.group(0) if "dpi" in m.group(0).lower() else f"PRODUCT_LOCALES {m.group(1)} en_US en_IN",
-                      text,
-                  )
-                  if n:
-                      p.write_text(new_text)
-                      print(">>> Trimmed locales in:", rel)
+                      print(">>> Applied slim package & compressed APEX filter (Core GMS + all system languages intact)")
           PY
 
           python3 - <<'PY'
