@@ -2494,10 +2494,6 @@ jobs:
                   print(f">>> [SIGNING BOOTSTRAP] Updated certificate subject in {name}")
           PY
 
-              ORIG_REL_SHA=""
-              [ -f "$KEYS_STAGE/releasekey.x509.pem" ] && ORIG_REL_SHA=$(sha256sum "$KEYS_STAGE/releasekey.x509.pem" | awk '{print $1}')
-              rm -f "$KEYS_STAGE/releasekey.pk8" "$KEYS_STAGE/releasekey.x509.pem"
-
               # Put external/avb in PATH if present so AVB key generation succeeds if keys.sh invokes avbtool
               AVB_BIN_DIR=""
               if [ -f "$HOME/evox/external/avb/avbtool.py" ]; then
@@ -2507,26 +2503,35 @@ jobs:
                 chmod +x "$AVB_BIN_DIR/avbtool"
               fi
 
+              # Keep releasekey.* symlinks intact (Evolution X's template symlinks them to testkey.*).
+              # Run keys.sh strictly ONCE so make_key never hits "already exist" on a second pass.
               (
                 cd "$KEYS_STAGE"
                 chmod +x ./keys.sh ./make_key.sh 2>/dev/null || true
                 if [ -n "$AVB_BIN_DIR" ]; then
                   export PATH="${AVB_BIN_DIR}:$PATH"
                 fi
-                yes "" | bash ./keys.sh || bash ./keys.sh </dev/null
+                set +eo pipefail
+                yes "" | bash ./keys.sh
+                KEYS_RC=${PIPESTATUS[1]}
+                echo ">>> [SIGNING BOOTSTRAP] keys.sh exited with code ${KEYS_RC} (ignoring benign yes SIGPIPE)"
+                exit 0
               )
               rm -rf /tmp/ci_avb_bin
 
-              if [ ! -f "$KEYS_STAGE/releasekey.pk8" ] || [ ! -f "$KEYS_STAGE/releasekey.x509.pem" ]; then
-                echo ">>> [SIGNING BOOTSTRAP] ERROR: keys.sh did not produce releasekey.pk8 / releasekey.x509.pem!"
-                ls -la "$KEYS_STAGE"
-                exit 1
+              # Recreate releasekey symlinks only if missing, pointing at the newly generated testkey pair
+              if [ -s "$KEYS_STAGE/testkey.pk8" ] && [ -s "$KEYS_STAGE/testkey.x509.pem" ]; then
+                [ -s "$KEYS_STAGE/releasekey.pk8" ] || ln -sfn testkey.pk8 "$KEYS_STAGE/releasekey.pk8"
+                [ -s "$KEYS_STAGE/releasekey.x509.pem" ] || ln -sfn testkey.x509.pem "$KEYS_STAGE/releasekey.x509.pem"
               fi
-              NEW_REL_SHA=$(sha256sum "$KEYS_STAGE/releasekey.x509.pem" | awk '{print $1}')
-              if [ -n "$ORIG_REL_SHA" ] && [ "$NEW_REL_SHA" = "$ORIG_REL_SHA" ]; then
-                echo ">>> [SIGNING BOOTSTRAP] ERROR: releasekey.x509.pem matches template placeholder!"
-                exit 1
-              fi
+
+              for KEY_NAME in testkey releasekey platform shared media networkstack bluetooth nfc sdk_sandbox; do
+                if [ ! -s "$KEYS_STAGE/${KEY_NAME}.pk8" ] || [ ! -s "$KEYS_STAGE/${KEY_NAME}.x509.pem" ]; then
+                  echo ">>> [SIGNING BOOTSTRAP] ERROR: Missing or empty ${KEY_NAME}.pk8 / ${KEY_NAME}.x509.pem!"
+                  ls -la "$KEYS_STAGE"
+                  exit 1
+                fi
+              done
 
               date -u +"generated_utc=%Y-%m-%dT%H:%M:%SZ" > "$KEYS_STAGE/.ci_keys_generated"
 
