@@ -2458,9 +2458,9 @@ jobs:
           # --- Persistent Inline Private Signing Keys (Option A: sambhav-2358/evox-signing-keys) ---
           if [ "$ENABLE_SIGNING" = "true" ]; then
             echo ">>> [SIGNING] Preparing persistent private keys from ${SIGNING_KEYS_REPO}..."
-            KEYS_STAGE="/tmp/signing_keys_stage"
             KEYS_DEST="$HOME/evox/vendor/evolution-priv/keys"
-            rm -rf "$KEYS_STAGE" "$KEYS_DEST"
+            KEYS_STAGE="$KEYS_DEST"
+            rm -rf "$KEYS_DEST" /tmp/signing_keys_stage
             mkdir -p "$(dirname "$KEYS_DEST")"
             AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
 
@@ -2557,9 +2557,7 @@ jobs:
               exit 1
             fi
 
-            rm -rf "$KEYS_STAGE/.git"
-            cp -a "$KEYS_STAGE" "$KEYS_DEST"
-            rm -rf "$KEYS_STAGE"
+            rm -rf "$KEYS_DEST/.git"
             chmod 600 "$KEYS_DEST"/*.pk8 2>/dev/null || true
 
             # Verify Evolution X build tree auto-includes vendor/evolution-priv/keys/keys.mk; fallback-hook if tree uses lineage-priv or none
