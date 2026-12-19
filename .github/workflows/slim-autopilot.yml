@@ -1014,6 +1014,10 @@ jobs:
           git config --global user.name "Builder"
           git config --global user.email "builder@example.com"
           git config --global lfs.concurrenttransfers 8
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 120
           sudo hostnamectl set-hostname gh-builder 2>/dev/null || sudo hostname gh-builder 2>/dev/null || true
           grep -qE '[[:space:]]gh-builder([[:space:]]|$)' /etc/hosts || echo "127.0.1.1 gh-builder" | sudo tee -a /etc/hosts >/dev/null
           df -h / /mnt 2>/dev/null || df -h /
@@ -1153,10 +1157,33 @@ jobs:
           }
 
           repo manifest -o /tmp/resolved.xml
-          python3 -c 'import xml.etree.ElementTree as ET; paths=sorted({p.get("path") or p.get("name") for p in ET.parse("/tmp/resolved.xml").findall(".//project") if (p.get("path") or p.get("name"))}); open("/tmp/batch1.txt","w").write("\n".join(p for p in paths if not p.startswith("prebuilts/"))+"\n"); open("/tmp/batch2.txt","w").write("\n".join(p for p in paths if p.startswith("prebuilts/"))+"\n")'
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          projs = {}
+          for p in ET.parse("/tmp/resolved.xml").findall(".//project"):
+              path = p.get("path") or p.get("name")
+              name = p.get("name") or path
+              if path:
+                  projs[path] = name
+          paths = sorted(projs)
+          heavy_prefixes = ("prebuilts/clang/host/linux-x86", "prebuilts/rust")
+          b1 = [p for p in paths if not p.startswith("prebuilts/")]
+          b3 = [p for p in paths if any(p == hp or p.startswith(hp + "/") for hp in heavy_prefixes)]
+          b3_set = set(b3)
+          b2 = [p for p in paths if p.startswith("prebuilts/") and p not in b3_set]
+          open("/tmp/batch1.txt", "w").write(("\n".join(b1) + "\n") if b1 else "")
+          open("/tmp/batch2.txt", "w").write(("\n".join(b2) + "\n") if b2 else "")
+          open("/tmp/batch3_heavy.txt", "w").write(("\n".join(b3) + "\n") if b3 else "")
+          with open("/tmp/project_map.tsv", "w") as f:
+              for p in paths:
+                  f.write(f"{p}\t{projs[p]}\n")
+          print(f">>> [SYNC SPLIT] batch1={len(b1)} | batch2_prebuilts={len(b2)} | batch3_heavy_solo={len(b3)}")
+          PY
+
           sync_batch_with_backoff() {
             local BFILE="$1" INIT_J="$2"
             shift 2
+            [ -s "$BFILE" ] || return 0
             if eatmydata xargs -a "$BFILE" repo sync -c -j"$INIT_J" --no-clone-bundle --no-tags --optimized-fetch --prune; then
               return 0
             fi
@@ -1173,14 +1200,46 @@ jobs:
             return 1
           }
 
+          sync_heavy_solo_with_cleanup() {
+            local BFILE="$1"
+            [ -s "$BFILE" ] || return 0
+            local PROJ PNAME TRY OK WAIT_S
+            while IFS= read -r PROJ; do
+              [ -n "$PROJ" ] || continue
+              PNAME=$(awk -F'\t' -v p="$PROJ" '$1==p{print $2; exit}' /tmp/project_map.tsv)
+              OK=0
+              for TRY in 1 2 3 4 5; do
+                echo ">>> [HEAVY PREBUILT SYNC] Syncing ${PROJ} solo (-j1, HTTP/1.1, try ${TRY}/5)..."
+                if eatmydata repo sync -c -j1 --no-clone-bundle --no-tags --optimized-fetch --force-sync "$PROJ"; then
+                  OK=1
+                  break
+                fi
+                WAIT_S=$((TRY * 20))
+                echo ">>> [HEAVY PREBUILT RETRY] ${PROJ} failed on try ${TRY}/5 (GnuTLS/EOF); purging partial pack state & waiting ${WAIT_S}s..."
+                rm -rf ".repo/projects/${PROJ}.git" "$PROJ" 2>/dev/null || true
+                [ -n "$PNAME" ] && rm -rf ".repo/project-objects/${PNAME}.git" 2>/dev/null || true
+                sleep "$WAIT_S"
+              done
+              if [ "$OK" -ne 1 ]; then
+                echo ">>> ERROR: Heavy prebuilt repo ${PROJ} failed after 5 solo attempts!"
+                return 1
+              fi
+            done < "$BFILE"
+          }
+
           sync_batch_with_backoff /tmp/batch1.txt 12 30:6 75:4
           record_batch_revs /tmp/batch1.txt
           if [ "$PIPELINE_STAGE" = "sniper" ] && [ "$SAME_SESSION_GRAPH" != "true" ]; then
             find .repo -name "*.pack" -delete
           fi
-          # Prebuilts (esp. prebuilts/rust on android.googlesource.com) hit anonymous HTTP 429 at -j12; use -j6 + backoff
+          # Prebuilts on android.googlesource.com: sync regular prebuilts at -j6 + heavy clang/rust solo at -j1 (HTTP/1.1)
           sync_batch_with_backoff /tmp/batch2.txt 6 45:3 90:2 120:1
           record_batch_revs /tmp/batch2.txt
+          if [ "$PIPELINE_STAGE" = "sniper" ] && [ "$SAME_SESSION_GRAPH" != "true" ]; then
+            find .repo -name "*.pack" -delete
+          fi
+          sync_heavy_solo_with_cleanup /tmp/batch3_heavy.txt
+          [ -s /tmp/batch3_heavy.txt ] && record_batch_revs /tmp/batch3_heavy.txt
           if [ "$PIPELINE_STAGE" = "sniper" ] && [ "$SAME_SESSION_GRAPH" != "true" ]; then
             find .repo -name "*.pack" -delete
           fi
@@ -2435,17 +2494,85 @@ jobs:
             mkdir -p "$(dirname "$KEYS_DEST")"
             AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
 
-            set +e
-            git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth=1 "https://github.com/${SIGNING_KEYS_REPO}.git" "$KEYS_STAGE" >/dev/null 2>&1
-            CLONE_RC=$?
-            set -e
+            clone_private_keys_with_retry() {
+              local DEST="$1" TRY WAIT_S
+              for TRY in 1 2 3 4 5; do
+                rm -rf "$DEST"
+                if git -c http.version=HTTP/1.1 -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth=1 "https://github.com/${SIGNING_KEYS_REPO}.git" "$DEST" >/dev/null 2>&1; then
+                  return 0
+                fi
+                WAIT_S=$((TRY * 10))
+                echo ">>> [SIGNING] Clone of ${SIGNING_KEYS_REPO} failed (try ${TRY}/5); retrying in ${WAIT_S}s..."
+                sleep "$WAIT_S"
+              done
+              return 1
+            }
 
-            if [ "$CLONE_RC" -eq 0 ] && [ -f "$KEYS_STAGE/keys.mk" ] && [ -f "$KEYS_STAGE/releasekey.pk8" ] && [ -f "$KEYS_STAGE/releasekey.x509.pem" ] && [ -f "$KEYS_STAGE/.ci_keys_generated" ]; then
-              echo ">>> [SIGNING] Pulled existing persistent key set from ${SIGNING_KEYS_REPO}!"
+            check_keys_repo_branches() {
+              local TRY OUT
+              for TRY in 1 2 3 4 5; do
+                if OUT=$(gh api "repos/${SIGNING_KEYS_REPO}/branches" -q 'length' 2>/dev/null) && [[ "$OUT" =~ ^[0-9]+$ ]]; then
+                  echo "$OUT"
+                  return 0
+                fi
+                sleep $((TRY * 8))
+              done
+              return 1
+            }
+
+            KEYS_BRANCH_COUNT=""
+            if ! KEYS_BRANCH_COUNT=$(check_keys_repo_branches); then
+              echo "::error::Could not reach GitHub API for ${SIGNING_KEYS_REPO} after 5 attempts! Aborting instead of risking key mismatch."
+              exit 1
+            fi
+
+            NEED_BOOTSTRAP=0
+            if [ "${KEYS_BRANCH_COUNT:-0}" -gt 0 ]; then
+              if ! clone_private_keys_with_retry "$KEYS_STAGE"; then
+                echo "::error::${SIGNING_KEYS_REPO} has existing branch(es) (${KEYS_BRANCH_COUNT}), but cloning failed after 5 attempts! Aborting to protect dirty-flash keys."
+                exit 1
+              fi
+              if [ -f "$KEYS_STAGE/keys.mk" ] && [ -f "$KEYS_STAGE/releasekey.pk8" ] && [ -f "$KEYS_STAGE/releasekey.x509.pem" ] && [ -f "$KEYS_STAGE/.ci_keys_generated" ]; then
+                echo ">>> [SIGNING] Pulled existing persistent key set from ${SIGNING_KEYS_REPO}!"
+              else
+                echo "::error::${SIGNING_KEYS_REPO} is non-empty (${KEYS_BRANCH_COUNT} branch(es)) but missing expected key files! Inspect repo manually to avoid overwriting keys."
+                ls -la "$KEYS_STAGE" || true
+                exit 1
+              fi
             else
-              echo ">>> [SIGNING] ${SIGNING_KEYS_REPO} is empty — running ONE-TIME Evolution X key bootstrap..."
-              rm -rf "$KEYS_STAGE"
-              git clone --depth=1 https://github.com/Evolution-X/vendor_evolution-priv_keys-template "$KEYS_STAGE"
+              NEED_BOOTSTRAP=1
+            fi
+
+            if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
+              echo ">>> [SIGNING] ${SIGNING_KEYS_REPO} is confirmed empty (0 branches) — running ONE-TIME Evolution X key bootstrap..."
+              TPL_OK=0
+              for TRY in 1 2 3 4 5; do
+                rm -rf "$KEYS_STAGE"
+                if git -c http.version=HTTP/1.1 clone --depth=1 https://github.com/Evolution-X/vendor_evolution-priv_keys-template "$KEYS_STAGE"; then
+                  TPL_OK=1
+                  break
+                fi
+                WAIT_S=$((TRY * 10))
+                echo ">>> [SIGNING BOOTSTRAP] Template git clone failed (try ${TRY}/5); retrying in ${WAIT_S}s..."
+                sleep "$WAIT_S"
+              done
+              if [ "$TPL_OK" -ne 1 ]; then
+                echo ">>> [SIGNING BOOTSTRAP] Git clone failed 5 times; falling back to GitHub tarball download..."
+                rm -rf "$KEYS_STAGE" /tmp/evox_keys_tpl.tar.gz
+                mkdir -p "$KEYS_STAGE"
+                if curl -fsSL --http1.1 --connect-timeout 15 --max-time 90 --retry 5 --retry-all-errors --retry-delay 8 \
+                  -H "Authorization: Bearer ${GH_TOKEN}" \
+                  "https://api.github.com/repos/Evolution-X/vendor_evolution-priv_keys-template/tarball" -o /tmp/evox_keys_tpl.tar.gz \
+                  && tar -xzf /tmp/evox_keys_tpl.tar.gz -C "$KEYS_STAGE" --strip-components=1; then
+                  rm -f /tmp/evox_keys_tpl.tar.gz
+                  TPL_OK=1
+                  echo ">>> [SIGNING BOOTSTRAP] Downloaded keys template via GitHub API tarball fallback!"
+                else
+                  rm -f /tmp/evox_keys_tpl.tar.gz
+                  echo "::error::Failed to fetch Evolution-X/vendor_evolution-priv_keys-template via both git and tarball!"
+                  exit 1
+                fi
+              fi
               rm -rf "$KEYS_STAGE/.git"
 
               # Customize X.509 certificate subject in make_key.sh / keys.sh
@@ -2513,17 +2640,37 @@ jobs:
                 git config user.email "sambhav2358@users.noreply.github.com"
                 git add -A
                 git commit -m "Bootstrap persistent Evolution X signing keys (one-time)" >/dev/null
-                set +e
-                git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${SIGNING_KEYS_REPO}.git" HEAD:main >/dev/null 2>&1
-                PUSH_RC=$?
-                set -e
-                if [ "$PUSH_RC" -ne 0 ]; then
-                  echo ">>> [SIGNING BOOTSTRAP] Push raced with peer account (rc=${PUSH_RC}); pulling canonical keys from ${SIGNING_KEYS_REPO}..."
+                PUSH_OK=0
+                RACED=0
+                for TRY in 1 2 3 4 5; do
+                  set +e
+                  git -c http.version=HTTP/1.1 -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" push "https://github.com/${SIGNING_KEYS_REPO}.git" HEAD:main >/dev/null 2>&1
+                  PUSH_RC=$?
+                  set -e
+                  if [ "$PUSH_RC" -eq 0 ]; then
+                    PUSH_OK=1
+                    echo ">>> [SIGNING BOOTSTRAP] Pushed persistent key set to private repo ${SIGNING_KEYS_REPO} (branch main)!"
+                    break
+                  fi
+                  NOW_BR=$(check_keys_repo_branches 2>/dev/null || echo 0)
+                  if [ "${NOW_BR:-0}" -gt 0 ]; then
+                    RACED=1
+                    echo ">>> [SIGNING BOOTSTRAP] Push raced with peer account; pulling canonical keys from ${SIGNING_KEYS_REPO}..."
+                    break
+                  fi
+                  WAIT_S=$((TRY * 10))
+                  echo ">>> [SIGNING BOOTSTRAP] Push failed due to network error (rc=${PUSH_RC}, try ${TRY}/5); retrying in ${WAIT_S}s..."
+                  sleep "$WAIT_S"
+                done
+                if [ "$RACED" -eq 1 ]; then
                   cd /tmp
-                  rm -rf "$KEYS_STAGE"
-                  git -c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}" clone --depth=1 "https://github.com/${SIGNING_KEYS_REPO}.git" "$KEYS_STAGE" >/dev/null 2>&1
-                else
-                  echo ">>> [SIGNING BOOTSTRAP] Pushed persistent key set to private repo ${SIGNING_KEYS_REPO} (branch main)!"
+                  if ! clone_private_keys_with_retry "$KEYS_STAGE"; then
+                    echo "::error::Failed to pull canonical keys from ${SIGNING_KEYS_REPO} after push race!"
+                    exit 1
+                  fi
+                elif [ "$PUSH_OK" -ne 1 ]; then
+                  echo "::error::Failed to push bootstrapped signing keys to ${SIGNING_KEYS_REPO} after 5 attempts! Aborting so keys are never lost."
+                  exit 1
                 fi
               )
             fi
