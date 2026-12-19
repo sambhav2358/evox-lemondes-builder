@@ -3613,8 +3613,8 @@ jobs:
               fi
 
 
-              if [ "${ROOT_FREE_MB:-99999}" -lt 1500 ]; then
-                echo ">>> [DISK EMERGENCY] Physical disk <1.5GB (${ROOT_FREE_MB}MB). Stopping Ninja cleanly!"
+              if [ "${ROOT_FREE_MB:-99999}" -lt 100 ]; then
+                echo ">>> [DISK EMERGENCY] Physical disk <0.1GB (${ROOT_FREE_MB}MB). Stopping Ninja cleanly!"
                 touch /tmp/disk_guard_cutoff
                 kill -TERM "$BUILD_PID" 2>/dev/null || true
                 break
