@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17 GMS) - Slim Autopilot v7 (2-Pass Sniper + Merged Union)
+name: Build Evolution X (Android 17 GMS) - Slim Autopilot v8 (2-Pass Sniper + Merged Union)
 
 on:
   workflow_dispatch:
@@ -1408,7 +1408,7 @@ jobs:
       #   Stage 2 (sniper2_union): SkipSoong=1 -> 2.5h Small Quick Libs only
       #   Stage 3 (rom_build):     SkipSoong=1 -> Read-Only Union -> m droid
       # =========================================================================
-      - name: 5. Configure Target & Execute Stage (Slim Cuts v7 + No-AFDO + No-LTO + 2-Pass Split)
+      - name: 5. Configure Target & Execute Stage (Slim Cuts v8 + No-AFDO + No-LTO + 2-Pass Split)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -1667,7 +1667,7 @@ jobs:
                               pass
 
                   # B) Maintainer avatar drawables
-                  elif any(p.startswith("drawable") or p.startswith("mipmap") for p in parts_low) and avatar_name_re.search(stem_low):
+                  elif f.name != "ci_maintainer_avatar_s.xml" and any(p.startswith("drawable") or p.startswith("mipmap") for p in parts_low) and avatar_name_re.search(stem_low):
                       if suffix_low == ".xml":
                           f.write_text(AVATAR_XML)
                           avatar_patched.append(str(f))
@@ -2778,7 +2778,7 @@ jobs:
 
           CCACHE_RO_MODE=0
           rm -f /tmp/ccache_stats.log
-          # Offload out/soong/.temp & TMPDIR to /mnt ephemeral SSD when available; otherwise use Btrfs zstd:1 out/soong/.temp
+          # Offload TMPDIR to /mnt ephemeral SSD when available; otherwise use Btrfs zstd:1 out/soong/.temp (never symlink/bind-mount out/soong/.temp because soong_ui runs os.RemoveAll on it)
           BUILD_TMPDIR="$HOME/evox/out/soong/.temp"
           mkdir -p "$BUILD_TMPDIR"
           ROOT_SRC=$(findmnt -n -o SOURCE / 2>/dev/null || true)
@@ -2787,11 +2787,9 @@ jobs:
           if [ -n "$MNT_SRC" ] && [ "$MNT_SRC" != "$ROOT_SRC" ] && [ "${MNT_FREE_MB:-0}" -ge 10240 ]; then
             sudo mkdir -p /mnt/ci_tmp
             sudo chown -R "$USER:$USER" /mnt/ci_tmp
-            rm -rf "$HOME/evox/out/soong/.temp"
-            ln -sfn /mnt/ci_tmp "$HOME/evox/out/soong/.temp"
             BUILD_TMPDIR="/mnt/ci_tmp"
             export TMPDIR="$BUILD_TMPDIR"
-            echo ">>> [DISK OFFLOAD] Linked out/soong/.temp -> ${BUILD_TMPDIR} (/mnt separate SSD, ${MNT_FREE_MB}MB free)"
+            echo ">>> [DISK OFFLOAD] Exported TMPDIR=${BUILD_TMPDIR} (/mnt separate SSD, ${MNT_FREE_MB}MB free)"
           else
             export TMPDIR="$BUILD_TMPDIR"
           fi
@@ -2830,7 +2828,7 @@ jobs:
           MIN_CUTOFF_SEC=$(( (COMPILE_MINS - 3) * 60 ))
           echo ">>> Dynamic Timer: Pass=${MATRIX_PASS}/${MAX_PASS} | Stage=${PIPELINE_STAGE^^} | Slot=${MY_SLOT} | Setup=${ELAPSED_SETUP_MINS}m | Reserve=${POST_RESERVE_MINS}m | Compile=${COMPILE_MINS}m | Mode=${OUTPUT_MODE} | SkipSoong=${SKIP_SOONG_GRAPH} | CacheRO=${CCACHE_RO_MODE}"
 
-          rm -rf /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/disk_guard_cutoff \
+          rm -rf /tmp/soong_done /tmp/build_complete /tmp/sniper_early_handoff /tmp/disk_guard_cutoff /tmp/stage3_main_build_started \
             /tmp/ccache_shedded /tmp/evo_heavy_grp_*.txt /tmp/evo_heavy_manifest.tsv \
             /tmp/evo_rest_objs.txt /tmp/evo_objs_raw.txt /tmp/evo_hchunk_* /tmp/evo_rchunk_* /tmp/ninja_inputs.err \
             /tmp/already_cached_objs.txt /tmp/ccache_scan_t*.txt \
@@ -2960,7 +2958,7 @@ jobs:
             printf '%s\n' "$MANIFEST_SHA" > out/.ci_manifest_sha
             LC_ALL=C sort -u /tmp/tree_revs.txt > /tmp/pinned_revs.txt
             stream_upload_tar "$HOME/evox" "out" "$GRAPH_TAG" "soong-graph.tar.zst" \
-              "Slim Soong/Ninja Graph v7 (${SESSION_ID})" \
+              "Slim Soong/Ninja Graph v8 (${SESSION_ID})" \
               "Pinned manifest-matched slim Ninja graph uploaded in Stage 1 (SHA=${MANIFEST_SHA}, schema=${GRAPH_SCHEMA})." \
               "{\"session_id\":\"${SESSION_ID}\",\"manifest_sha\":\"${MANIFEST_SHA}\",\"graph_schema\":\"${GRAPH_SCHEMA}\",\"cache_schema\":\"${CACHE_SCHEMA}\"}" \
               "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/.path_interposer_log --exclude=out/soong_ui --exclude=out/soong/.temp --exclude=out/*.log* --exclude=out/*.trace* --exclude=*.pk8" \
@@ -3444,15 +3442,18 @@ jobs:
               fi
 
               echo ">>> [STAGE 3 FINAL ROM + GRAPH CACHE] Jumping straight into Ninja for: ${BUILD_TARGET}..."
+              touch /tmp/stage3_main_build_started
               run_soong_ui_with_skip "1" "" "${BUILD_TARGET_ARR[@]}"
               touch /tmp/build_complete
             elif [ "$SOONG_SKIP_PATCHED" = "true" ]; then
               echo ">>> [STAGE 3 FINAL ROM] Graph missed; generating fresh slim graph then building: ${BUILD_TARGET}..."
               run_soong_nothing
               touch /tmp/soong_done
+              touch /tmp/stage3_main_build_started
               run_soong_ui_with_skip "1" "" "${BUILD_TARGET_ARR[@]}"
               touch /tmp/build_complete
             else
+              touch /tmp/stage3_main_build_started
               run_soong_ui_with_skip "0" "" "${BUILD_TARGET_ARR[@]}"
               touch /tmp/build_complete
             fi
@@ -3485,7 +3486,7 @@ jobs:
           SWAP_REMOVED=$([ -f /swapfile2 ] && echo 0 || echo 1)
           DEAD_TREE_SHEDDED=0
           CCACHE_SHEDDED=0
-          OBJS_SHEDDED=0
+          OBJS_SHED_PASS=0
           LAST_TRIM_TS="$START_TS"
           while kill -0 $BUILD_PID 2>/dev/null; do
             sleep 60
@@ -3517,27 +3518,22 @@ jobs:
             if [ "$SWAP_REMOVED" -eq 1 ]; then
               CUR_TS=$(date +%s)
               ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
+              MAIN_S3_ACTIVE=0
+              if [ "$PIPELINE_STAGE" = "rom_build" ] && [ -f /tmp/stage3_main_build_started ] && [ "$N_TOT" -ge 50000 ]; then
+                MAIN_S3_ACTIVE=1
+              fi
 
-              if [ "$PIPELINE_STAGE" = "rom_build" ] && [ "$DEAD_TREE_SHEDDED" -eq 0 ] && [ "$NINJA_PCT" -ge 5 ]; then
-                echo ">>> [DEAD-TREE SHED] Ninja active (${NINJA_PCT}%); pruning non-ROM dirs & unused clang versions (preserving prebuilts/go & kernel clang)..."
+              if [ "$MAIN_S3_ACTIVE" -eq 1 ] && [ "$DEAD_TREE_SHEDDED" -eq 0 ] && [ "$NINJA_PCT" -ge 5 ]; then
+                echo ">>> [DEAD-TREE SHED] Main ROM Ninja active (${NINJA_PCT}%, ${N_CUR}/${N_TOT}); pruning guaranteed non-ROM dirs..."
                 rm -rf \
                   ~/evox/cts \
-                  ~/evox/prebuilts/abi-dumps \
+                  ~/evox/test/vts \
+                  ~/evox/platform_testing \
+                  ~/evox/development/samples \
                   ~/evox/prebuilts/qemu-kernel \
                   ~/evox/prebuilts/android-emulator \
                   ~/evox/prebuilts/asuite \
                   ~/evox/prebuilts/clang/host/linux-x86/profiles 2>/dev/null || true
-                USED_CLANGS=$(grep -rhoE 'clang-r[0-9]+[a-z]?' ~/evox/out/soong/build.*.ninja ~/evox/out/build-*.ninja ~/evox/out/combined-*.ninja 2>/dev/null | sort -u || true)
-                if [ -n "$USED_CLANGS" ]; then
-                  for cdir in ~/evox/prebuilts/clang/host/linux-x86/clang-r*; do
-                    [ -d "$cdir" ] || continue
-                    cname=$(basename "$cdir")
-                    if ! echo "$USED_CLANGS" | grep -qx "$cname"; then
-                      echo ">>> [DEAD-TREE SHED] Removing unused clang toolchain: ${cname}"
-                      rm -rf "$cdir" 2>/dev/null || true
-                    fi
-                  done
-                fi
                 sync
                 sudo fstrim ~/evox 2>/dev/null || true
                 DEAD_TREE_SHEDDED=1
@@ -3546,7 +3542,7 @@ jobs:
                 echo ">>> [DEAD-TREE SHED] Complete! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
               fi
 
-              if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$PIPELINE_STAGE" = "rom_build" ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
+              if [ "$CCACHE_RO_MODE" -eq 1 ] && [ "$MAIN_S3_ACTIVE" -eq 1 ] && [ "$CCACHE_SHEDDED" -eq 0 ] \
                 && { [ "$NINJA_PCT" -ge 90 ] || { [ "${ROOT_FREE_MB:-99999}" -lt 16000 ] && [ "$NINJA_PCT" -ge 70 ]; } || [ "${ROOT_FREE_MB:-99999}" -lt 10000 ]; }; then
                 echo ">>> [CCACHE SHED] Proactive/tight shed (${ROOT_FREE_MB}MB free at ${NINJA_PCT}%). Reclaiming local read-only ccache before 99% packaging..."
                 grep -vE '^[[:space:]]*disable[[:space:]]*=' ~/evox/.ccache/ccache.conf 2>/dev/null > ~/evox/.ccache/ccache.conf.tmp || true
@@ -3563,9 +3559,11 @@ jobs:
                 echo ">>> [CCACHE SHED] Complete! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
               fi
 
-              if [ "$PIPELINE_STAGE" = "rom_build" ] && [ "$OBJS_SHEDDED" -eq 0 ] \
-                && { [ "$NINJA_PCT" -ge 95 ] || { [ "${ROOT_FREE_MB:-99999}" -lt 12000 ] && [ "$NINJA_PCT" -ge 90 ]; }; }; then
-                echo ">>> [OBJ SHED] Safely reclaiming already-linked .o/.o.d intermediates (${ROOT_FREE_MB}MB free at ${NINJA_PCT}%) before 99% OTA packaging..."
+              if [ "$MAIN_S3_ACTIVE" -eq 1 ] && { \
+                { [ "$OBJS_SHED_PASS" -eq 0 ] && { [ "$NINJA_PCT" -ge 95 ] || { [ "${ROOT_FREE_MB:-99999}" -lt 12000 ] && [ "$NINJA_PCT" -ge 90 ]; }; }; } \
+                || { [ "$OBJS_SHED_PASS" -eq 1 ] && [ "$NINJA_PCT" -ge 98 ]; }; }; then
+                OBJS_SHED_PASS=$((OBJS_SHED_PASS + 1))
+                echo ">>> [OBJ SHED #${OBJS_SHED_PASS}] Safely reclaiming already-linked .o/.o.d intermediates (${ROOT_FREE_MB}MB free at ${NINJA_PCT}%) before 99% OTA packaging..."
                 python3 - "$HOME/evox/out/soong/.intermediates" <<'PY' || true
           import os, pathlib, sys, time
           root = pathlib.Path(sys.argv[1])
@@ -3575,16 +3573,20 @@ jobs:
           cutoff = now - 60.0
           removed_files = 0
           removed_bytes = 0
+          skip_tokens = ("crtbegin", "crtend", "bpf", "_object")
           for dirpath, dirnames, _ in os.walk(root):
               if "obj" not in dirnames:
                   continue
+              dp_low = dirpath.lower()
+              if any(tok in dp_low for tok in skip_tokens):
+                  continue
               vdir = pathlib.Path(dirpath)
               obj_dir = vdir / "obj"
-              # Find newest finished linked output (.so, .a, or unstripped binary) in this variant dir
+              # Only trust real linked outputs (.so, .a, or unstripped/* binaries) older than 60s
               linked_mtime = 0.0
               try:
                   for entry in vdir.iterdir():
-                      if entry.is_file() and (entry.suffix in (".so", ".a") or (entry.stat().st_mode & 0o111)):
+                      if entry.is_file() and entry.suffix in (".so", ".a"):
                           st = entry.stat()
                           if st.st_size > 0 and st.st_mtime < cutoff and st.st_mtime > linked_mtime:
                               linked_mtime = st.st_mtime
@@ -3599,6 +3601,9 @@ jobs:
                   continue
               if linked_mtime <= 0.0:
                   continue
+              # Verify EVERY .o file in obj_dir is older than linked_mtime (protects multi-output modules)
+              cand_files = []
+              safe_dir = True
               for odp, _, ofiles in os.walk(obj_dir):
                   for fn in ofiles:
                       if not (fn.endswith(".o") or fn.endswith(".o.d")):
@@ -3606,20 +3611,30 @@ jobs:
                       fp = os.path.join(odp, fn)
                       try:
                           st = os.stat(fp)
-                          if st.st_mtime <= linked_mtime:
-                              os.unlink(fp)
-                              removed_files += 1
-                              removed_bytes += st.st_size
+                          if st.st_mtime > linked_mtime:
+                              safe_dir = False
+                              break
+                          cand_files.append((fp, st.st_size))
                       except OSError:
                           pass
+                  if not safe_dir:
+                      break
+              if not safe_dir:
+                  continue
+              for fp, fsz in cand_files:
+                  try:
+                      os.unlink(fp)
+                      removed_files += 1
+                      removed_bytes += fsz
+                  except OSError:
+                      pass
           print(f">>> [OBJ SHED] Deleted {removed_files} already-linked .o/.o.d files ({removed_bytes // (1024 * 1024)} MB)")
           PY
                 sync
                 sudo fstrim ~/evox 2>/dev/null || true
-                OBJS_SHEDDED=1
                 LAST_TRIM_TS="$CUR_TS"
                 ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
-                echo ">>> [OBJ SHED] Complete! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
+                echo ">>> [OBJ SHED #${OBJS_SHED_PASS}] Complete! Phys Disk Free: $(df -h / | awk 'NR==2{print $4}')"
               fi
 
               if [ "${ROOT_FREE_MB:-99999}" -lt 1500 ]; then
@@ -3726,7 +3741,7 @@ jobs:
           CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
           SNIPER1_TAG="slim-sniper1-${MY_SLOT}-${SESSION_ID}"
           stream_upload_tar "$HOME/evox" ".ccache" "$SNIPER1_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 1 v7 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 1 v8 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1 heavy-lib sniper cache (${CCACHE_MB}MB, slot=${MY_SLOT}, ccache ${CCACHE_VER}, no-AFDO, no-LTO, -g0)." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper1\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}" \
             "--exclude=.ccache/tmp"
@@ -3768,7 +3783,7 @@ jobs:
 
           echo ">>> [STAGE 2 UPLOAD] Uploading own Stage 1+2 cache (${SNIPER2_MB}MB) -> ${REPO_SLUG}@${MY_SNIPER2_TAG}..."
           stream_upload_tar "$HOME/evox" ".ccache" "$MY_SNIPER2_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 2 v7 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 2 v8 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1+2 combined sniper cache (heavy + 2.5h small libs, ${SNIPER2_MB}MB, slot=${MY_SLOT})." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper2\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${SNIPER2_MB}}" \
             "--exclude=.ccache/tmp"
@@ -3879,7 +3894,7 @@ jobs:
           fi
 
           stream_upload_tar "$UNION_PARENT" ".ccache" "$UNION_TAG" "ccache.tar.zst" \
-            "Slim CCache Union v7 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
+            "Slim CCache Union v8 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
             "2-Pass Sniper Unified Slim Cache (Stage 1 Heavy + Stage 2 2.5h Small Libs; ${UNION_MB}MB, L${RECOMPRESS_LEVEL}, peer_source=${PEER_SOURCE})." \
             "{\"session_id\":\"${SESSION_ID}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"max_gb\":${CCACHE_SIZE_GB},\"compression_level\":${RECOMPRESS_LEVEL},\"peer_merged\":${PEER_READY},\"peer_source\":\"${PEER_SOURCE}\"}" \
             "--exclude=.ccache/tmp"
@@ -3908,9 +3923,21 @@ jobs:
           sudo swapoff /swapfile2 2>/dev/null || true
           sudo rm -f /swapfile2
 
+          OUT_DIR="/home/runner/evox/out/target/product/lemonades"
           ROOT_FREE_MB=$(df -Pm / | awk 'NR==2{print $4}')
           if [ "${ROOT_FREE_MB:-0}" -lt 14000 ]; then
-            rm -rf ~/evox/.ccache ~/evox/out/target/product/lemonades/symbols
+            rm -rf ~/evox/.ccache "${OUT_DIR}/symbols"
+            if [ "$OUTPUT_MODE" != "fastboot" ]; then
+              CHECK_ZIP=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip" | head -n 1 || true)
+              [ -z "$CHECK_ZIP" ] && CHECK_ZIP=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip" | head -n 1 || true)
+              if [ -n "$CHECK_ZIP" ] && [ -s "$CHECK_ZIP" ]; then
+                echo ">>> [7C DISK RECLAIM] Verified OTA zip ($(basename "$CHECK_ZIP")); reclaiming intermediates/obj/raw imgs before staging..."
+                rm -rf ~/evox/out/soong/.intermediates "${OUT_DIR}/obj" \
+                  "${OUT_DIR}"/*-target_files-*.zip \
+                  "${OUT_DIR}/system.img" "${OUT_DIR}/system_ext.img" "${OUT_DIR}/product.img" \
+                  "${OUT_DIR}/vendor.img" "${OUT_DIR}/odm.img" 2>/dev/null || true
+              fi
+            fi
             sync
             sudo fstrim -v ~/evox 2>/dev/null || true
           fi
@@ -3929,8 +3956,6 @@ jobs:
             mkdir -p "$STAGE_DIR"
           fi
           echo ">>> [ROM STAGE] Staging release assets in ${STAGE_DIR} (root=${ROOT_FREE_MB}MB, mnt=${MNT_FREE_MB}MB)"
-
-          OUT_DIR="/home/runner/evox/out/target/product/lemonades"
           for f in boot.img init_boot.img recovery.img dtbo.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_vendor.img super_empty.img android-info.txt; do
             if [ -f "$OUT_DIR/$f" ]; then
               cp "$OUT_DIR/$f" "${STAGE_DIR}/"
@@ -3957,7 +3982,7 @@ jobs:
               mv "${STAGE_DIR}/${ARCHIVE_BASE}.partaa" "${STAGE_DIR}/${ARCHIVE_BASE}"
             fi
             (cd "$STAGE_DIR" && sha256sum ${ARCHIVE_BASE}* 2>/dev/null || true) >> "${STAGE_DIR}/SHA256SUMS.txt"
-            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v7 (${SESSION_ID} / ${MY_SLOT}). Reassemble split .part* files with cat before extracting."
+            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v8 (${SESSION_ID} / ${MY_SLOT}). Reassemble split .part* files with cat before extracting."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             [ -z "$ROM_ZIPS" ] && ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
@@ -3978,7 +4003,7 @@ jobs:
                 cp "$z" "${STAGE_DIR}/${BASE}"
               fi
             done <<< "$ROM_ZIPS"
-            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v7 (${SESSION_ID} / ${MY_SLOT}). Reassemble any split .part* files with cat before sideloading."
+            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v8 (${SESSION_ID} / ${MY_SLOT}). Reassemble any split .part* files with cat before sideloading."
           fi
 
           # Universal 2 GiB GitHub Releases asset safety guard (auto-split any file > 1.90 GB into 1800 MiB parts)
@@ -4001,7 +4026,7 @@ jobs:
             gh api -X DELETE "repos/${REPO_SLUG}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || true
             sleep $((i * 4))
             if gh release create "$RELEASE_TAG" -R "$REPO_SLUG" \
-              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v7 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v8 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
               CREATE_OK=1
               break
