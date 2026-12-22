@@ -1,4 +1,4 @@
-name: Build Evolution X (Android 17 GMS) - Slim Autopilot v6.1 (2-Pass Sniper + Merged Union)
+name: Build Evolution X (Android 17 GMS) - Slim Autopilot v6.2 (2-Pass Sniper + Merged Union)
 
 on:
   workflow_dispatch:
@@ -79,7 +79,7 @@ on:
         type: boolean
         default: true
       selinux_permissive:
-        description: "Bring-up mode: set androidboot.selinux=permissive & insecure early ADB (ro.adb.secure=0) to bypass SELinux bootloops & enable USB logcat"
+        description: "Bring-up mode: set androidboot.selinux=permissive, androidboot.init_fatal_panic=true (pstore dump on init crash) & insecure early ADB (ro.adb.secure=0)"
         type: boolean
         default: true
 
@@ -96,7 +96,7 @@ env:
   MAX_PASS: "167"
   STATE_TAG: "slim-autopilot-state"
   CACHE_SCHEMA: "v4-cc414-noafdo-nolto-g0"
-  GRAPH_SCHEMA: "v16-cnb-noafdo-nolto-noproflist-g0-d8-vab7g-nocapex-signed-alllang-slim"
+  GRAPH_SCHEMA: "v17-cnb-noafdo-nolto-noproflist-g0-d8-vab7g-nocapex-initpanic-signed-alllang-slim"
   CCACHE_VER: "4.14.4"
 
 jobs:
@@ -1415,7 +1415,7 @@ jobs:
       #   Stage 2 (sniper2_union): SkipSoong=1 -> 2.5h Small Quick Libs only
       #   Stage 3 (rom_build):     SkipSoong=1 -> Read-Only Union -> m droid
       # =========================================================================
-      - name: 5. Configure Target & Execute Stage (Slim Cuts v6.1 + No-AFDO + No-LTO + 2-Pass Split)
+      - name: 5. Configure Target & Execute Stage (Slim Cuts v6.2 + No-AFDO + No-LTO + 2-Pass Split)
         id: compile
         if: steps.check.outputs.skip != 'true'
         env:
@@ -1804,10 +1804,10 @@ jobs:
               txt = lem_bc.read_text(errors="ignore")
               if "CI_SELINUX_PERMISSIVE_V61" not in txt:
                   lem_bc.write_text(
-                      txt.rstrip() + "\n\n# --- CI_SELINUX_PERMISSIVE_V61 (Bring-up SELinux Permissive) ---\n"
-                      "BOARD_KERNEL_CMDLINE += androidboot.selinux=permissive\n"
+                      txt.rstrip() + "\n\n# --- CI_SELINUX_PERMISSIVE_V61 (Bring-up SELinux Permissive + Init Fatal Panic) ---\n"
+                      "BOARD_KERNEL_CMDLINE += androidboot.selinux=permissive androidboot.init_fatal_panic=true\n"
                   )
-                  print(">>> [BRING-UP SELINUX] Added BOARD_KERNEL_CMDLINE += androidboot.selinux=permissive in device/oneplus/lemonades/BoardConfig.mk")
+                  print(">>> [BRING-UP SELINUX] Added BOARD_KERNEL_CMDLINE += androidboot.selinux=permissive androidboot.init_fatal_panic=true in device/oneplus/lemonades/BoardConfig.mk")
 
           # 2. Insecure early ADB in build/make/core/*.mk (replaces ro.adb.secure=1 -> 0 cleanly without duplicate-prop errors)
           adb_patched = []
@@ -3031,7 +3031,7 @@ jobs:
             printf '%s\n' "$MANIFEST_SHA" > out/.ci_manifest_sha
             LC_ALL=C sort -u /tmp/tree_revs.txt > /tmp/pinned_revs.txt
             stream_upload_tar "$HOME/evox" "out" "$GRAPH_TAG" "soong-graph.tar.zst" \
-              "Slim Soong/Ninja Graph v6.1 (${SESSION_ID})" \
+              "Slim Soong/Ninja Graph v6.2 (${SESSION_ID})" \
               "Pinned manifest-matched slim Ninja graph uploaded in Stage 1 (SHA=${MANIFEST_SHA}, schema=${GRAPH_SCHEMA})." \
               "{\"session_id\":\"${SESSION_ID}\",\"manifest_sha\":\"${MANIFEST_SHA}\",\"graph_schema\":\"${GRAPH_SCHEMA}\",\"cache_schema\":\"${CACHE_SCHEMA}\"}" \
               "--exclude=out/.lock --exclude=out/.ninja_fifo --exclude=out/.path_interposer_log --exclude=out/soong_ui --exclude=out/soong/.temp --exclude=out/*.log* --exclude=out/*.trace* --exclude=*.pk8" \
@@ -3717,7 +3717,7 @@ jobs:
           CCACHE_MB=$(du -sm ~/evox/.ccache | awk '{print $1}')
           SNIPER1_TAG="slim-sniper1-${MY_SLOT}-${SESSION_ID}"
           stream_upload_tar "$HOME/evox" ".ccache" "$SNIPER1_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 1 v6.1 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 1 v6.2 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1 heavy-lib sniper cache (${CCACHE_MB}MB, slot=${MY_SLOT}, ccache ${CCACHE_VER}, no-AFDO, no-LTO, -g0)." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper1\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${CCACHE_MB}}" \
             "--exclude=.ccache/tmp"
@@ -3759,7 +3759,7 @@ jobs:
 
           echo ">>> [STAGE 2 UPLOAD] Uploading own Stage 1+2 cache (${SNIPER2_MB}MB) -> ${REPO_SLUG}@${MY_SNIPER2_TAG}..."
           stream_upload_tar "$HOME/evox" ".ccache" "$MY_SNIPER2_TAG" "ccache.tar.zst" \
-            "Slim Autopilot Sniper Stage 2 v6.1 (${MY_SLOT} / ${SESSION_ID})" \
+            "Slim Autopilot Sniper Stage 2 v6.2 (${MY_SLOT} / ${SESSION_ID})" \
             "Stage 1+2 combined sniper cache (heavy + 2.5h small libs, ${SNIPER2_MB}MB, slot=${MY_SLOT})." \
             "{\"session_id\":\"${SESSION_ID}\",\"slot\":\"${MY_SLOT}\",\"stage\":\"sniper2\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"size_mb\":${SNIPER2_MB}}" \
             "--exclude=.ccache/tmp"
@@ -3870,7 +3870,7 @@ jobs:
           fi
 
           stream_upload_tar "$UNION_PARENT" ".ccache" "$UNION_TAG" "ccache.tar.zst" \
-            "Slim CCache Union v6.1 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
+            "Slim CCache Union v6.2 ${CCACHE_SIZE_GB}G L${RECOMPRESS_LEVEL} (${SESSION_ID})" \
             "2-Pass Sniper Unified Slim Cache (Stage 1 Heavy + Stage 2 2.5h Small Libs; ${UNION_MB}MB, L${RECOMPRESS_LEVEL}, peer_source=${PEER_SOURCE})." \
             "{\"session_id\":\"${SESSION_ID}\",\"cache_schema\":\"${CACHE_SCHEMA}\",\"max_gb\":${CCACHE_SIZE_GB},\"compression_level\":${RECOMPRESS_LEVEL},\"peer_merged\":${PEER_READY},\"peer_source\":\"${PEER_SOURCE}\"}" \
             "--exclude=.ccache/tmp"
@@ -3947,7 +3947,7 @@ jobs:
               mv "${STAGE_DIR}/${ARCHIVE_BASE}.partaa" "${STAGE_DIR}/${ARCHIVE_BASE}"
             fi
             (cd "$STAGE_DIR" && sha256sum ${ARCHIVE_BASE}* 2>/dev/null || true) >> "${STAGE_DIR}/SHA256SUMS.txt"
-            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v6.1 (${SESSION_ID} / ${MY_SLOT}). Reassemble split .part* files with cat before extracting."
+            RELEASE_NOTES="Slim Fastboot build (m droid) via Slim Autopilot v6.2 (${SESSION_ID} / ${MY_SLOT}). Reassemble split .part* files with cat before extracting."
           else
             ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "EvolutionX-*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
             [ -z "$ROM_ZIPS" ] && ROM_ZIPS=$(find "$OUT_DIR" -maxdepth 1 -name "evolution_*.zip" ! -name "*-ota-*.zip" ! -name "*-target_files-*.zip")
@@ -3968,7 +3968,7 @@ jobs:
                 cp "$z" "${STAGE_DIR}/${BASE}"
               fi
             done <<< "$ROM_ZIPS"
-            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v6.1 (${SESSION_ID} / ${MY_SLOT}). Reassemble any split .part* files with cat before sideloading."
+            RELEASE_NOTES="Slim OTA ZIP build via Slim Autopilot v6.2 (${SESSION_ID} / ${MY_SLOT}). Reassemble any split .part* files with cat before sideloading."
           fi
 
           # Universal 2 GiB GitHub Releases asset safety guard (auto-split any file > 1.90 GB into 1800 MiB parts)
@@ -3991,7 +3991,7 @@ jobs:
             gh api -X DELETE "repos/${REPO_SLUG}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || true
             sleep $((i * 4))
             if gh release create "$RELEASE_TAG" -R "$REPO_SLUG" \
-              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v6.1 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
+              --title "Evolution X Android 17 GMS - OnePlus 9R (Slim v6.2 ${SESSION_ID} #${{ github.run_number }} - ${OUTPUT_MODE})" \
               --notes "$RELEASE_NOTES"; then
               CREATE_OK=1
               break
